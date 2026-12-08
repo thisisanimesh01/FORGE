@@ -1,6 +1,7 @@
 # FORGE: Autonomous Software Engineering Agent
 
 [![CI Matrix](https://img.shields.io/badge/CI-Passing-brightgreen.svg)](https://github.com/thisisanimesh01/FORGE/actions)
+[![Version](https://img.shields.io/badge/version-0.1.0b1-orange.svg)](pyproject.toml)
 [![Python Version](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-fail--closed-red.svg)](docs/SECURITY_THREAT_MODEL.md)
