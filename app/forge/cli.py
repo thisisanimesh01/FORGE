@@ -17,8 +17,6 @@ app = typer.Typer(
 
 # Sub-command groups
 db_app = typer.Typer(help="Database management commands.")
-# Sub-command groups
-db_app = typer.Typer(help="Database management commands.")
 findings_app = typer.Typer(help="Finding inspection commands.")
 sandbox_app = typer.Typer(help="Sandbox diagnostics and execution commands.")
 provider_app = typer.Typer(help="LLM provider diagnostics and configuration checks.")
@@ -52,6 +50,28 @@ app.add_typer(publish_app, name="publish")
 orchestrate_app = typer.Typer(help="Phase 13 End-to-end engineering orchestration commands.")
 app.add_typer(orchestrate_app, name="orchestrate")
 
+
+
+def _version_callback(value: bool) -> None:
+    """Print FORGE version and exit when --version / -V is passed."""
+    if value:
+        typer.echo(f"FORGE version: {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_callback(
+    version_flag: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        help="Show FORGE version and exit.",
+        callback=_version_callback,
+        is_eager=True,
+    ),
+) -> None:
+    """FORGE supervised engineering CLI."""
+    _ = version_flag
 
 
 @app.command()
@@ -141,7 +161,11 @@ def doctor() -> None:
     typer.echo("-------------------------------------")
     typer.echo(f"  Static Inspection: {'[READY]' if summary.static_inspection_ready else '[NOT READY]'}")
     typer.echo(f"  Docker Sandboxing: {'[READY]' if summary.live_execution_ready else '[NOT READY - SKIPPED]'}")
-    typer.echo(f"  Local Inference:   {'[READY]' if summary.local_inference_ready else '[NOT READY]'}")
+    if summary.local_inference_ready:
+        inf_badge = "[READY - OFFLINE MOCK]" if provider_name == "fake" else "[READY]"
+    else:
+        inf_badge = "[NOT READY]"
+    typer.echo(f"  Local Inference:   {inf_badge}")
     typer.echo(f"  Overall Status:    [{summary.overall_status}]")
     typer.echo(f"  {summary.summary_message}")
 

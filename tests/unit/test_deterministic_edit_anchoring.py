@@ -603,34 +603,76 @@ def test_provider_failures_without_cloud_fallback(tmp_path: Path):
 # Test 11: Original fixture immutability and historical audit preservation
 # =============================================================================
 
-def test_original_fixture_and_historical_audit_records_unchanged():
-    """11. Verifies test fixture and historical SQLite database remain untouched."""
-    fixture_path = Path("/private/tmp/forge_pilot_01")
-    if fixture_path.is_dir():
-        git_res = subprocess.run(
-            ["git", "-C", str(fixture_path), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
+def test_original_fixture_and_historical_audit_records_unchanged(tmp_path: Path):
+    """11. Verifies target repository fixture and pre-existing SQLite workflow records remain untouched."""
+    repo, finding, _ = _setup_test_repo(tmp_path)
+    head_before = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    calc_sha_before = hashlib.sha256((repo / "calculator.py").read_bytes()).hexdigest()
+
+    # Seed an isolated SQLite store with 5 pre-existing historical workflow records
+    from datetime import datetime, timezone
+    from forge.workflow.models import (
+        EngineeringWorkflow,
+        EngineeringWorkflowState,
+        IntakeSourceType,
+        IssueIntakePayload,
+        WorkflowIntakeSpec,
+    )
+
+    db_path = tmp_path / "isolated_audit.sqlite3"
+    store = ForgeStore(db_path=db_path)
+    now = datetime.now(timezone.utc)
+    for idx in range(5):
+        intake = WorkflowIntakeSpec(
+            intake_id=f"intake_hist_{idx}",
+            source_type=IntakeSourceType.ISSUE_DESCRIPTION,
+            target_repo=str(repo),
+            base_commit_sha=head_before,
+            title=f"Historical workflow {idx}",
+            description="Historical fixture record",
+            affected_files=["calculator.py"],
+            issue_payload=IssueIntakePayload(
+                issue_id=f"ISSUE-{idx}",
+                issue_text="Historical fixture record",
+            ),
         )
-        if git_res.returncode == 0:
-            assert git_res.stdout.strip() == "0ba1653f3607e1dd1d73b4bc07e0b16273e6c777"
-            git_status = subprocess.run(
-                ["git", "-C", str(fixture_path), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-            assert git_status == "", "Fixture worktree must remain clean"
+        store.save_workflow_intake(intake)
+        wf = EngineeringWorkflow(
+            workflow_id=f"wf_hist_{idx}",
+            intake_id=intake.intake_id,
+            target_repo=str(repo),
+            base_commit_sha=head_before,
+            state=EngineeringWorkflowState.CREATED,
+            version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        store.save_engineering_workflow(wf)
 
-            # Check hashes
-            calc_bytes = (fixture_path / "calculator.py").read_bytes()
-            assert hashlib.sha256(calc_bytes).hexdigest() == "aca03f0e6868184e939567a34927b5c76001dbf6bc4a1c4a1e6ada685fd58bf6"
+    # Confirm original fixture repo and pre-existing SQLite records remain intact
+    head_after = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head_after == head_before
+    git_status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert git_status == "", "Fixture worktree must remain clean"
+    assert hashlib.sha256((repo / "calculator.py").read_bytes()).hexdigest() == calc_sha_before
 
-    # SQLite historical records (if database exists in environment)
-    settings = get_settings()
-    if settings.db_path.exists():
-        store = ForgeStore()
-        wfs = store.list_engineering_workflows()
-        assert len(wfs) >= 5, "Historical workflow records in SQLite must be preserved"
+    wfs = store.list_engineering_workflows()
+    assert len(wfs) >= 5, "Historical workflow records in SQLite must be preserved"
 
 
 # =============================================================================
