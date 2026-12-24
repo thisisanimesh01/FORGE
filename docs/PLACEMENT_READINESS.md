@@ -1,0 +1,139 @@
+# FORGE — Placement Readiness & Technical Interview Guide
+
+**Project:** FORGE (`0.1.0b1`) — Find bugs, Observe and understand code, Repair defects, Generate and verify tests, Engineer pull requests  
+**Repository:** `https://github.com/thisisanimesh01/FORGE`  
+**License:** Apache 2.0  
+
+---
+
+## A. Project Explanation
+
+- **Problem Solved:** Conversational AI coding assistants often mutate files directly on the developer's host, execute untrusted repository scripts without isolation, send proprietary source code to cloud APIs, and lack verifiable root-cause evidence or audit trails.
+- **Target Users:** Software engineers, security-conscious engineering teams, and DevSecOps operators who want automated defect investigation and supervised patch synthesis with hard containment and human approval boundaries.
+- **Technical Approach & Core Architecture:** FORGE is a local-first Python 3.11–3.13 CLI and orchestration engine structured around an explicit 18-state workflow state machine (`forge.orchestration`), AST-based Python repository intelligence (`forge.repository`, `forge.analysis`), causal root-cause analysis (`forge.causality`), digest-bound human approval (`forge.repair_execution.ledger`), fail-closed Docker sandboxing (`forge.sandbox`), and tamper-evident SHA-256 hash-chained SQLite audit ledgers (`forge.storage`).
+- **Key Engineering Trade-Offs:**
+  - **Fail-closed Docker requirement vs. convenience:** Refuses to run target repository tests on the host when Docker is unavailable (`SKIPPED_SANDBOX_UNAVAILABLE`), trading convenience for host safety.
+  - **Local-only Ollama vs. large cloud models:** Eliminates external data leakage and API costs, trading raw 70B+ model accuracy for local 1.7B–4B feasibility on 8 GB hardware backed by deterministic AST/budget validators.
+  - **Python-first AST depth vs. multi-language breadth:** Deep symbol/call/module/impact analysis is implemented cleanly using Python's `ast` module rather than shipping fragile regex parsers for unsupported languages.
+
+---
+
+## B. Technologies Genuinely Used
+
+- **Language & Runtime:** Python 3.11, 3.12, 13 (tested locally on Python 3.13.6, Apple M1 arm64)
+- **CLI & Schema Validation:** Typer, Rich, Pydantic v2, Pydantic-Settings
+- **Persistence & Concurrency:** SQLite (WAL mode, pooled connections in `forge.storage.sqlite_pool`), SHA-256 hash-chained event logs
+- **Local AI Inference:** Local Ollama (`http://localhost:11434/v1` OpenAI-compatible HTTP client via `httpx` with SSRF URL/DNS pinning)
+- **Isolation & Security:** Docker (`--network none`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, UID `1000:1000`, 64 MB `tmpfs`), regex secret redaction (`redact_secrets`)
+- **Testing & Supply Chain:** `pytest`, `pytest-asyncio`, `pip-audit`, `build`, `compileall`, GitHub Actions (pinned action SHAs, `harden-runner`, OIDC SLSA provenance attestation)
+
+---
+
+## C. Verified Metrics (Observed on Apple MacBook Air M1, 8 GB RAM)
+
+- **Offline Test Suite:** `2,170 passed, 8 skipped, 0 failed` (`2,178` collected; 3 Docker daemon tests skipped when Docker is stopped, 3 opt-in Ollama live tests, 2 Docker-gated unit skips).
+- **Live Local Ollama Integration (`FORGE_LIVE_OLLAMA_TESTS=1`, `qwen2.5:3b`):** `3/3 passed` in `5.82s`.
+- **Dependency Vulnerability Audit (`pip-audit -r requirements/constraints.txt`):** `0` known vulnerabilities.
+- **Repository Intelligence Performance (`benchmark_phase13_m4_performance.py`):**
+  - Small repo (15 modules): cold index `137.47 ms`, warm `54.53 ms`, 1-file delta `61.62 ms`, cached context `3.86 ms` (`259.07 rps`).
+  - Large repo (250 modules): cold index `2,295.04 ms`, warm `854.68 ms`, 1-file delta `875.13 ms`, cached context `32.79 ms`, peak memory `39.5 MB`.
+  - Concurrent SQLite workflows: 100 workflows/events/checkpoints in `38.57 ms`, 8 threads x 40 workflows in `10.85 ms`.
+  - Local Ollama `qwen2.5:3b` HTTP client reuse: `89.43 ms` median vs `116.24 ms` fresh client (~23% faster).
+- **Defect Repair Benchmark (11 fixtures):**
+  - Offline deterministic mode: `11/11` (`100.0%`) outcome accuracy in `3.08s`.
+  - Live Ollama `qwen2.5:3b`: `6/11` (`54.5%`) exact outcome match, `100.0%` precision, `0.0%` false-fix rate, `0.0%` regression rate, `100.0%` scope compliance (5 empty-diff 3B proposals cleanly rejected fail-closed).
+- **Explicit Limitations:** Docker daemon was not running during this validation pass (live container tests skipped); Python-only AST depth; `cli.py` is a large 4,855-line module.
+
+---
+
+## D. Role-Specific Resume Bullet Points (Evidence-Backed)
+
+### Software Engineer / Software Development Engineer
+- Engineered **FORGE**, an 80K+ LOC local-first autonomous debugging and repair platform in Python 3.11–3.13 with a deterministic 18-state orchestration engine, validated by **2,170 passing tests** and **0 known CVEs** (`pip-audit`).
+- Built an incremental Python AST indexer, call-graph, and module dependency-graph pipeline achieving **854.68 ms** warm indexing on 250-module repositories and **3.86–32.79 ms** cached context retrieval.
+
+### AI Systems Engineer
+- Designed an evidence-grounded LLM investigation and repair pipeline for local Ollama models (`qwen2.5:3b` / `qwen3:4b`) on 8 GB M1 hardware, enforcing **100% scope compliance** and **0% false-fix rate** via deterministic AST semantic verification and fail-closed diff-budget gates.
+- Implemented shared `httpx` connection pooling and SSRF DNS-pinning for local LLM endpoints, reducing median per-call HTTP overhead from **116.24 ms to 89.43 ms** (~23%) while blocking cloud fallback by policy.
+
+### Backend Engineer
+- Architected a WAL-mode SQLite persistence layer (`forge.storage`) with connection pooling, idempotency keys, and SHA-256 hash-chained audit events, sustaining **100 workflow writes in 38.57 ms** and **8-thread concurrent execution in 10.85 ms**.
+- Enforced tamper-evident human approval gates binding operator identity, OS principal verification, file scope, and SHA-256 plan digests before isolated patch execution.
+
+### Developer Tools / Security Engineer
+- Built a fail-closed Docker execution policy (`--network none`, `--read-only`, `--cap-drop ALL`, UID `1000:1000`) and symlink-aware protected-file guard that refuses host execution when Docker is unavailable.
+- Delivered a Typer CLI (`forge doctor`, `inspect`, `orchestrate`, `benchmark`, `release verify`) and reproducible E2E demonstration verifying target repository immutability and SLSA-ready release artifacts.
+
+---
+
+## E. 30+ Project-Specific Interview Questions & Answers
+
+1. **Why did you build FORGE around an explicit state machine instead of an open-ended agent loop?**
+   To guarantee deterministic transitions, prevent repair execution before human approval (`AWAITING_HUMAN_APPROVAL`), and support crash recovery from persisted SQLite checkpoints.
+2. **How does FORGE prevent an LLM from modifying arbitrary files?**
+   Proposals are validated against an allowlisted file scope, protected-file boundaries (`.env*`, `*.db*`, `.git`), and a SHA-256 plan digest bound to the human approval record.
+3. **What happens if Docker is unavailable when running verification?**
+   FORGE fails closed (`SKIPPED_SANDBOX_UNAVAILABLE`) and refuses to execute untrusted target repository code on the host.
+4. **How do you prevent path traversal and symlink escapes during repository indexing?**
+   `discover_workspace_python_files` and `is_protected_path` disable `followlinks`, inspect `lstat` modes, resolve symlinks with `assert_contained_path`, and reject targets escaping the workspace root.
+5. **How does FORGE's incremental indexing work?**
+   `IncrementalRepositoryIndex` tracks file digests/mtimes and rebuilds only changed modules and affected graph edges, cutting 250-module index time from `2,295 ms` (cold) to `854 ms` (warm) / `875 ms` (1-file delta).
+6. **What is the depth of FORGE's language support?**
+   Full AST symbol indexing, call graphs, module dependency graphs, change-impact analysis, and AST semantic verification are Python-only (3.11–3.13); other languages get file-type breakdown and text search only.
+7. **How does FORGE stop prompt injection inside target repositories?**
+   Repository files are treated as untrusted data; the LLM has no shell tool and can only emit structured JSON proposals, which must pass deterministic AST and test-suite verification.
+8. **How is the approval gate protected against replay or tampering?**
+   `OrchestrationApprovalManager` checks plan digest (`SHA-256`), strategy ID, file scope, expiry timestamp, OS principal (`operator_principal`), and records consumed approvals in `ApprovalLedger`.
+9. **How do you handle SSRF when connecting to an LLM endpoint?**
+   `url_safety.py` enforces `http`/`https` only, blocks non-canonical IP encodings, private/metadata ranges, and 3xx redirects, and pins the resolved IP for `httpx` requests.
+10. **Why use SQLite in WAL mode instead of an external database?**
+    FORGE is local-first; WAL mode enables concurrent reads alongside writes with zero external daemon dependencies, achieving 100 workflow reads in `7.83 ms`.
+11. **How do you detect audit log tampering?**
+    Each `OrchestrationEvent` hashes its payload and links to the previous event's SHA-256 hash; `verify_audit_trail()` recomputes the chain and raises `AuditTrailTamperedError` on mismatch.
+12. **What happens if the target repo's `HEAD` moves after a plan is generated?**
+    Pre-approval revision drift checks compare current `HEAD` against `base_commit_sha` and halt with `RevisionDriftError`.
+13. **How did you optimize FORGE for an 8 GB Apple M1 MacBook Air?**
+    Used `tracemalloc` profiling, bounded context token budgets (`max_context_tokens=8000`), shared `httpx` client reuse, and tiered Ollama model sizing (`qwen2.5:3b` / `qwen3:4b` instead of 7B–8B models).
+14. **Why did `qwen2.5:3b` score 54.5% (6/11) on the repair benchmark, and why is that a good result?**
+    On 5 harder fixtures, the 3B model emitted empty diffs; FORGE's deterministic budget validator rejected all 5 fail-closed (`0%` false-fix rate, `0%` regression rate) rather than corrupting code.
+15. **How does `PatchAnchoring` avoid fragile line-number edits?**
+    It anchors replacements to exact trusted source content digests and validates AST syntax and indentation before applying changes in an isolated scratch workspace.
+16. **How does `forge.causality` prevent superficial symptom-masking fixes?**
+    It builds fault trees linking reproduction failures to upstream root-cause nodes and checks for contradictions before allowing repair planning.
+17. **How are secrets prevented from leaking into logs or SQLite?**
+    `redact_secrets()` scrubs API keys, Bearer tokens, AWS keys, and private key headers before persisting events, evidence, or reports.
+18. **How does `git_mediator.py` protect `.git` metadata?**
+    Target repositories are acquired into isolated mirrors, `.git` is excluded from LLM file tools and repair scopes, and publication is a separate explicitly authorized stage.
+19. **How do you test concurrency and crash recovery?**
+    `test_phase13_m2_autonomy_recovery.py` and `benchmark_phase13_m4_performance.py` test 8-thread concurrent workflows, idempotency keys, and checkpoint recovery from interrupted states.
+20. **What does `forge doctor` check?**
+    Python >=3.11, `git`, Docker daemon & socket permissions, SQLite schema version, and configured LLM provider health without mutating target repos.
+21. **Why is `FORGE_ALLOW_CLOUD_FALLBACK` locked to `False`?**
+    To guarantee that a local Ollama outage never silently leaks proprietary source code to a cloud API.
+22. **How do you verify release artifacts?**
+    `forge release manifest` generates `SHA256SUMS.txt` and `release_manifest.json`, and `scripts/verify_release_artifacts.py` checks digests, version alignment, and scans for leaked `.env`/`.sqlite3`/`tests/` files.
+23. **How does `ChangeImpactAnalyzer` work?**
+    It combines symbol/call graphs and module dependency graphs to compute transitive callers and dependents of modified Python symbols.
+24. **What is the difference between `FakeLLMProvider` and `Ollama` in tests?**
+    `FakeLLMProvider` and `Fake*Adapter` provide deterministic offline CI coverage (`2,170` tests), while `FORGE_LIVE_OLLAMA_TESTS=1` exercises real local HTTP inference.
+25. **How does FORGE handle malformed Python files during indexing?**
+    `ast.parse` `SyntaxError`s are caught per file so one broken file never crashes repository-wide indexing.
+26. **What is `cli.py`'s biggest architectural debt right now?**
+    At 4,855 lines and 97 commands, `cli.py` is monolithic; splitting subcommand groups into `app/forge/cli/` submodules is the clearest next maintainability improvement.
+27. **How does `ApprovalLedger` prevent duplicate approval consumption?**
+    Approvals are bound to a specific workflow/plan digest and marked consumed atomically in SQLite.
+28. **How do you ensure CI stays deterministic without Docker or GPUs?**
+    CI runs `pytest tests/unit tests/security`, `pip-audit`, `compileall`, and `build` offline, while Docker/Ollama live tests are explicitly opt-in.
+29. **What happens if a patch introduces a regression in unrelated tests?**
+    `forge.repair_verification` runs differential baseline checks and classifies the candidate as `regression_detected`, blocking completion.
+30. **What would you prioritize next if taking FORGE from Beta to v1.0?**
+    Modularizing `cli.py`, adding Tree-sitter parsers for JS/TS/Go, and expanding real-world multi-file repair benchmarks with 7B+ local models on 16 GB+ hardware.
+
+---
+
+## F. Project Explanations (Interview Pitches)
+
+- **30-Second Explanation:** FORGE is a local-first, human-supervised software engineering agent in Python. Given a buggy repository, it builds AST symbol, call, and dependency graphs, diagnoses root causes from concrete evidence, proposes digest-bound repair plans, pauses for explicit human approval, verifies fixes in an isolated sandbox, and records everything in a tamper-evident SHA-256 SQLite audit ledger.
+- **1-Minute Explanation:** Unlike conversational coding assistants that edit host files or send code to cloud APIs, FORGE enforces strict security and engineering boundaries. It indexes Python repositories via AST without executing untrusted code, runs local Ollama inference with cloud fallback disabled, and halts at an `AWAITING_HUMAN_APPROVAL` gate bound to the plan's SHA-256 digest and file scope. Approved patches run in isolated scratch workspaces with Docker-enforced verification (`--network none`, non-root, `--cap-drop ALL`), backed by 2,170 offline tests and reproducible M1 benchmarks.
+- **3-Minute Technical Explanation:** *(Walk through the 5 core subsystems: (1) Safe Acquisition & Python AST Intelligence in `forge.repository` / `forge.analysis`, (2) Diagnosis, Causality & Planning in `forge.diagnosis` / `forge.causality` / `forge.repair_planning`, (3) 18-State Orchestrator & Approval Ledger in `forge.orchestration` / `forge.repair_execution`, (4) Fail-Closed Docker Sandbox & Quality Gates in `forge.sandbox` / `forge.repair_verification`, and (5) WAL-mode SQLite Persistence & Hash-Chained Audit Trail in `forge.storage`, highlighting the M1 8 GB benchmarks and `qwen2.5:3b` vs offline results.)*
+- **Detailed Architecture Walkthrough:** See the Mermaid lifecycle diagram in [README.md](../README.md) and the 9-boundary threat model in [SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md).

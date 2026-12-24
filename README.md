@@ -1,12 +1,14 @@
 # FORGE: Autonomous Software Engineering Agent
 
-[![CI Matrix](https://img.shields.io/badge/CI-Passing-brightgreen.svg)](https://github.com/thisisanimesh01/FORGE/actions)
+[![CI](https://github.com/thisisanimesh01/FORGE/actions/workflows/ci.yml/badge.svg)](https://github.com/thisisanimesh01/FORGE/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/version-0.1.0b1-orange.svg)](pyproject.toml)
 [![Python Version](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-fail--closed-red.svg)](docs/SECURITY_THREAT_MODEL.md)
 
-FORGE (**F**ind bugs, **O**bserve and understand code, **R**epair defects, **G**enerate and verify tests, **E**ngineer pull requests) is an enterprise-grade autonomous software engineering agent. Unlike conversational coding assistants, FORGE coordinates end-to-end defect investigation, causal root-cause analysis, supervised repair synthesis, and container-isolated regression verification under strict human governance.
+FORGE (**F**ind bugs, **O**bserve and understand code, **R**epair defects, **G**enerate and verify tests, **E**ngineer pull requests) is a local-first, human-supervised software engineering intelligence platform. FORGE coordinates end-to-end defect investigation, causal root-cause analysis, digest-bound repair planning, and container-isolated regression verification under strict human governance.
+
+> **Current Release Status:** `0.1.0b1` (Supervised Beta) · **Verified Offline Suite:** `2,170 passed, 8 skipped, 0 failed` (Python 3.13.6) · **Supply Chain:** `0` known CVEs (`pip-audit`) · **Local Ollama Integration:** `3/3` live tests passing (`qwen2.5:3b`)
 
 ---
 
@@ -82,16 +84,25 @@ source .venv/bin/activate
 pip install -e .
 ```
 
-### 3. Start Local Inference
+### 3. Start Local Inference (Apple M1 8 GB Tiered Recommendations)
 ```bash
 ollama serve
-ollama pull deepseek-r1:8b
+# Lightweight (8 GB unified memory, 1.4–1.9 GB):
+ollama pull qwen2.5:3b   # or qwen3:1.7b
+# Standard (8 GB M1 with headroom, 2.5 GB):
+ollama pull qwen3:4b
+# Higher-Resource (16 GB+ RAM):
+ollama pull qwen2.5-coder:7b
 ```
 
-### 4. Verify System Health
+### 4. Verify System Health & Run Reproducible Demo
 ```bash
+forge --version
 forge doctor
+python3 scripts/demo_e2e.py
 ```
+
+`scripts/demo_e2e.py` creates an isolated buggy Python Git repository in a temporary directory, maps its AST/call/module graphs, halts at `AWAITING_HUMAN_APPROVAL`, records a digest-bound operator approval, verifies isolated execution, and confirms the original repository remains untouched (`Original Repo Clean: True`, `SHA-256 Event Chain Valid: True`).
 
 ---
 
@@ -140,27 +151,32 @@ forge orchestrate report <WORKFLOW_ID> --format markdown
 
 ---
 
-## Verification & Test Suite
+## Verification, Benchmarks & Language Support
 
-FORGE is backed by a comprehensive regression and security test suite passing on all supported Python versions (3.11, 3.12, and 3.13):
+FORGE is backed by a deterministic offline regression & security suite plus reproducible local benchmarks:
 
 ```bash
-# Run unit and core orchestration test suite
-pytest tests/unit/
+# Run unit and security test suites (offline CI gate)
+pytest tests/unit tests/security
 
-# Run complete security boundary and isolation suite
-pytest tests/security/
+# Run opt-in live local Ollama integration tests
+FORGE_LIVE_OLLAMA_TESTS=1 FORGE_LLM_MODEL=qwen2.5:3b pytest tests/integration/test_ollama_live_validation.py
 
-# Run end-to-end full regression suite
-pytest
+# Run reproducible performance & defect-repair benchmarks
+PYTHONPATH=app python3 app/forge/benchmarks/benchmark_phase13_m4_performance.py --profiles small concurrent_workflows
+forge benchmark repair --mode offline --format markdown
 ```
 
-*Status: 2,169 tests passed, 2 skipped across Python 3.11–3.13 matrix.*
+- **Test Status (Python 3.13.6 on Apple M1):** `2,170 passed, 8 skipped, 0 failed` offline (3 Docker daemon tests skipped when Docker is stopped; 3 opt-in Ollama live tests pass `3/3` when enabled; 2 Docker-gated unit skips).
+- **Repair Benchmark (`qwen2.5:3b` on M1 8 GB):** `11/11` (`100.0%`) in deterministic offline mode; `6/11` (`54.5%`) exact outcome match with `0%` false-fix rate, `0%` regression rate, and `100%` scope compliance in live `qwen2.5:3b` mode (5 empty-diff 3B proposals cleanly rejected fail-closed).
+- **Language Support Depth:** Deep AST symbol indexing, call graphs, module dependency graphs, change-impact analysis, and AST semantic verification are supported for **Python 3.11–3.13**. Other languages receive file-type breakdown and text/diff inspection only.
 
 ---
 
 ## Documentation Index
 
+- [Placement Readiness & Interview Guide](docs/PLACEMENT_READINESS.md): Architecture walkthroughs, verified metrics, role-specific resume bullets, and 30+ interview Q&As.
+- [Final Placement & Release Audit](docs/FORGE_PLACEMENT_FINAL_AUDIT.md): BEFORE-vs-AFTER engineering audit, security evidence, and release recommendation.
 - [Operator Guide](docs/OPERATOR_GUIDE.md): Complete operations handbook, workflow lifecycle, and CLI reference.
 - [Security Threat Model](docs/SECURITY_THREAT_MODEL.md): Fail-secure guarantees, sandbox boundaries, and SSRF protections.
 - [Beta Contract & Guarantees](docs/BETA_CONTRACT.md): Operational invariants and service contract.
