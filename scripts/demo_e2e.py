@@ -85,8 +85,8 @@ def _init_buggy_demo_repo(base_dir: Path) -> tuple[Path, str]:
 
 def run_demo() -> int:
     print("=" * 72)
-    print("FORGE Supervised Engineering Lifecycle — Reproducible E2E Demo")
-    print("Mode: Deterministic Offline Adapters (no network / no cloud fallback)")
+    print("FORGE Orchestration State-Machine SIMULATION (NOT Real Repair/Docker)")
+    print("Mode: Fake*Adapter Simulation (no LLM / no Docker / no real patch)")
     print("=" * 72)
 
     with tempfile.TemporaryDirectory(prefix="forge_demo_") as tmp:
@@ -147,7 +147,7 @@ def run_demo() -> int:
         allowed_files = list(plan.affected_files)
 
         print(f"       Workflow State: {pre_result.value}")
-        print(f"[6/10] Human Review Gate Reached:")
+        print("[6/10] Simulated Human Review Gate Reached (FakePlanningAdapter):")
         print(f"       Plan ID:     {plan.plan_id}")
         print(f"       Plan Digest: {plan_digest}")
         print(f"       Strategy:    {strategy_id}")
@@ -169,10 +169,12 @@ def run_demo() -> int:
             operator_principal=getpass.getuser(),
         )
         outcome = orch.submit_approval(approval)
-        assert outcome.is_valid, f"Approval rejected: {outcome.errors}"
-        print(f"[7/10] Human Approval Recorded for {approver_id} (digest-bound)")
+        if not outcome.is_valid:
+            print(f"[ERROR] Simulated approval rejected: {outcome.errors}", file=sys.stderr)
+            return 1
+        print(f"[7/10] Simulated Scripted Approval Recorded for {approver_id} (digest-bound)")
 
-        print("\n[8/10] Isolated Repair Execution -> [9/10] Regression Verification...")
+        print("\n[8/10] Simulated Repair Execution -> [9/10] Simulated Verification...")
         post_state = orch.run_until_approval_or_completion()
         final_result = orch.get_result()
         print(f"       Final Workflow State: {post_state.value}")
@@ -188,12 +190,21 @@ def run_demo() -> int:
             ["git", "status", "--porcelain"], cwd=repo_path, check=True, capture_output=True, text=True
         ).stdout.strip()
 
-        print(f"[10/10] Final Audit Report Generated ({len(report_md)} chars)")
+        repo_clean = (git_status == "")
+        file_unchanged = (discount_sha_before == discount_sha_after)
+        completed_ok = (post_state.value == "COMPLETED")
+
+        print(f"[10/10] Simulation Audit Report Generated ({len(report_md)} chars)")
         print(f"        SHA-256 Event Chain Valid: {chain_valid}")
-        print(f"        Original Repo Clean:       {git_status == ''}")
-        print(f"        Target File Unchanged:     {discount_sha_before == discount_sha_after}")
+        print(f"        Original Repo Clean:       {repo_clean}")
+        print(f"        Target File Unchanged:     {file_unchanged}")
         print("        External Publication:      NOT PERFORMED (human gate preserved)")
-        print("\nDemo completed successfully.")
+
+        if not (chain_valid and repo_clean and file_unchanged and completed_ok):
+            print("\n[FAIL] One or more simulation invariants failed.", file=sys.stderr)
+            return 1
+
+        print("\nOrchestration simulation completed successfully.")
 
     return 0
 
