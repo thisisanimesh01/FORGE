@@ -277,3 +277,21 @@ def test_duplicate_detection_with_mock_provider():
     f_match, is_identical = match
     assert f_match.finding_id == "run_mock_001"
     assert is_identical is True
+
+
+def test_cli_version_flags_and_doctor_mock_label(monkeypatch):
+    """CLI supports --version/-V flags and labels offline fake provider transparently in doctor."""
+    from typer.testing import CliRunner
+    from forge import __version__
+    from forge.cli import app
+
+    runner = CliRunner()
+    for flag in ("--version", "-V"):
+        res = runner.invoke(app, [flag])
+        assert res.exit_code == 0
+        assert f"FORGE version: {__version__}" in res.output
+
+    monkeypatch.setenv("FORGE_LLM_PROVIDER", "fake")
+    doc_res = runner.invoke(app, ["doctor"])
+    assert doc_res.exit_code == 0
+    assert "[READY - OFFLINE MOCK]" in doc_res.output
