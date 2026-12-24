@@ -31,33 +31,33 @@
 
 ## C. Verified Metrics (Observed on Apple MacBook Air M1, 8 GB RAM)
 
-- **Offline Test Suite:** `2,170 passed, 8 skipped, 0 failed` (`2,178` collected; 3 Docker daemon tests skipped when Docker is stopped, 3 opt-in Ollama live tests, 2 Docker-gated unit skips).
+- **Offline Test Suite:** `2,171 passed, 8 skipped, 0 failed` (`2,179` collected; 3 Docker daemon tests skipped when Docker is stopped, 3 opt-in Ollama live tests, 2 Docker-gated unit skips).
 - **Live Local Ollama Integration (`FORGE_LIVE_OLLAMA_TESTS=1`, `qwen2.5:3b`):** `3/3 passed` in `5.82s`.
 - **Dependency Vulnerability Audit (`pip-audit -r requirements/constraints.txt`):** `0` known vulnerabilities.
-- **Repository Intelligence Performance (`benchmark_phase13_m4_performance.py`):**
-  - Small repo (15 modules): cold index `137.47 ms`, warm `54.53 ms`, 1-file delta `61.62 ms`, cached context `3.86 ms` (`259.07 rps`).
-  - Large repo (250 modules): cold index `2,295.04 ms`, warm `854.68 ms`, 1-file delta `875.13 ms`, cached context `32.79 ms`, peak memory `39.5 MB`.
-  - Concurrent SQLite workflows: 100 workflows/events/checkpoints in `38.57 ms`, 8 threads x 40 workflows in `10.85 ms`.
-  - Local Ollama `qwen2.5:3b` HTTP client reuse: `89.43 ms` median vs `116.24 ms` fresh client (~23% faster).
-- **Defect Repair Benchmark (11 fixtures):**
-  - Offline deterministic mode: `11/11` (`100.0%`) outcome accuracy in `3.08s`.
-  - Live Ollama `qwen2.5:3b`: `6/11` (`54.5%`) exact outcome match, `100.0%` precision, `0.0%` false-fix rate, `0.0%` regression rate, `100.0%` scope compliance (5 empty-diff 3B proposals cleanly rejected fail-closed).
-- **Explicit Limitations:** Docker daemon was not running during this validation pass (live container tests skipped); Python-only AST depth; `cli.py` is a large 4,855-line module.
+- **Repository Intelligence Performance ([perf_ollama_qwen2.5_3b.json](benchmarks/perf_ollama_qwen2.5_3b.json), all 10 profiles, `iterations=3`, `warmup=1`):**
+  - Small repo (15 modules): cold index `134.18 ms`, warm `53.69 ms`, 1-file delta `59.02 ms`, cached context `3.85 ms` (`259.74 rps`).
+  - Large repo (250 modules): cold index `2,321.79 ms`, warm `1,026.29 ms`, 1-file delta `964.57 ms`, cached context `31.01 ms`, peak memory `39.66 MB`.
+  - Concurrent SQLite workflows: 100 workflows/events/checkpoints in `38.84 ms`, 8 threads x 40 workflows in `12.45 ms`.
+  - Local Ollama `qwen2.5:3b` HTTP client reuse: `106.83 ms` median vs `142.83 ms` fresh client (~25% faster).
+- **Defect Repair Benchmark (11 fixtures — Simulated Verification vs. Docker Runtime):**
+  - *Simulated mock verification (`verification_mode=simulated_mock`, `MagicMockSandbox`):* `11/11` (`100.0%`) in deterministic offline mode (`3.08s`); `6/11` (`54.5%`) with live `qwen2.5:3b` synthesis (`304.81s`, 5 empty-diff 3B proposals rejected by budget validator). Simulated verification does **not** prove runtime patch correctness.
+  - *Docker-backed verification (`--docker`, `verification_mode=docker_sandbox`):* **Blocked locally** because Docker daemon was not running (`10/11` runtime-dependent fixtures fail closed as `SANDBOX_UNAVAILABLE`).
+- **Explicit Limitations:** Docker runtime verification and `scripts/demo_real_repair.py` remain blocked until executed on a host with Docker running; Python-only AST depth; `cli.py` is a 4,873-line module; raw Python LOC in `app/forge` is `89,615` (`find app/forge -name "*.py" -print0 | xargs -0 wc -l`).
 
 ---
 
 ## D. Role-Specific Resume Bullet Points (Evidence-Backed)
 
 ### Software Engineer / Software Development Engineer
-- Engineered **FORGE**, an 80K+ LOC local-first autonomous debugging and repair platform in Python 3.11–3.13 with a deterministic 18-state orchestration engine, validated by **2,170 passing tests** and **0 known CVEs** (`pip-audit`).
-- Built an incremental Python AST indexer, call-graph, and module dependency-graph pipeline achieving **854.68 ms** warm indexing on 250-module repositories and **3.86–32.79 ms** cached context retrieval.
+- Engineered **FORGE**, an ~89.6K-LOC (`find app/forge -name "*.py" | xargs wc -l`) local-first debugging and repair platform in Python 3.11–3.13 with an 18-state orchestration engine, validated by **2,171 passing offline tests** and **0 known CVEs** (`pip-audit`).
+- Built an incremental Python AST indexer, call-graph, and module dependency-graph pipeline achieving **1,026.29 ms** warm indexing on 250-module repositories and **3.85–31.01 ms** cached context retrieval.
 
 ### AI Systems Engineer
-- Designed an evidence-grounded LLM investigation and repair pipeline for local Ollama models (`qwen2.5:3b` / `qwen3:4b`) on 8 GB M1 hardware, enforcing **100% scope compliance** and **0% false-fix rate** via deterministic AST semantic verification and fail-closed diff-budget gates.
-- Implemented shared `httpx` connection pooling and SSRF DNS-pinning for local LLM endpoints, reducing median per-call HTTP overhead from **116.24 ms to 89.43 ms** (~23%) while blocking cloud fallback by policy.
+- Designed an evidence-grounded LLM investigation and repair pipeline for local Ollama models (`qwen2.5:3b` / `qwen3:4b`) on 8 GB M1 hardware, achieving **6/11** (`54.5%`) specification-match under simulated verification with deterministic AST/diff-budget gates rejecting 5 empty-diff proposals fail-closed.
+- Implemented shared `httpx` connection pooling and SSRF DNS-pinning for local LLM endpoints, reducing median per-call HTTP overhead from **142.83 ms to 106.83 ms** (~25%) while disabling cloud fallback by default.
 
 ### Backend Engineer
-- Architected a WAL-mode SQLite persistence layer (`forge.storage`) with connection pooling, idempotency keys, and SHA-256 hash-chained audit events, sustaining **100 workflow writes in 38.57 ms** and **8-thread concurrent execution in 10.85 ms**.
+- Architected a WAL-mode SQLite persistence layer (`forge.storage`) with connection pooling, idempotency keys, and SHA-256 hash-chained audit events, sustaining **100 workflow writes in 38.84 ms** and **8-thread concurrent execution in 12.45 ms**.
 - Enforced tamper-evident human approval gates binding operator identity, OS principal verification, file scope, and SHA-256 plan digests before isolated patch execution.
 
 ### Developer Tools / Security Engineer
@@ -94,8 +94,8 @@
     Pre-approval revision drift checks compare current `HEAD` against `base_commit_sha` and halt with `RevisionDriftError`.
 13. **How did you optimize FORGE for an 8 GB Apple M1 MacBook Air?**
     Used `tracemalloc` profiling, bounded context token budgets (`max_context_tokens=8000`), shared `httpx` client reuse, and tiered Ollama model sizing (`qwen2.5:3b` / `qwen3:4b` instead of 7B–8B models).
-14. **Why did `qwen2.5:3b` score 54.5% (6/11) on the repair benchmark, and why is that a good result?**
-    On 5 harder fixtures, the 3B model emitted empty diffs; FORGE's deterministic budget validator rejected all 5 fail-closed (`0%` false-fix rate, `0%` regression rate) rather than corrupting code.
+14. **Why did `qwen2.5:3b` score 54.5% (6/11) under simulated verification, and why must it be separated from Docker runtime verification?**
+    On 5 harder fixtures, the 3B model emitted empty diffs and FORGE's deterministic budget validator rejected all 5 fail-closed. However, because `simulated_mock` uses `MagicMockSandbox`, it only validates plan/diff generation and policy gates—real runtime correctness requires `--docker` (`docker_sandbox`).
 15. **How does `PatchAnchoring` avoid fragile line-number edits?**
     It anchors replacements to exact trusted source content digests and validates AST syntax and indentation before applying changes in an isolated scratch workspace.
 16. **How does `forge.causality` prevent superficial symptom-masking fixes?**

@@ -1,84 +1,68 @@
 # FORGE — Final Engineering & Placement Readiness Audit
 
-**Project:** FORGE (`0.1.0b1`)  
-**Repository:** `https://github.com/thisisanimesh01/FORGE`  
-**Tracking Issue:** [#23](https://github.com/thisisanimesh01/FORGE/issues/23)  
-**Baseline `main` SHA:** `f28da4fc9bbf4e3ed938a008815ada67cf3387b6`  
-**Implementation Branch:** `engineering/forge-placement-readiness`  
-**Pre-Audit Commit SHA:** `d003610`  
+**Project:** FORGE (`0.1.0b1`)
+**Repository:** `https://github.com/thisisanimesh01/FORGE`
+**Tracking Issue:** [#23](https://github.com/thisisanimesh01/FORGE/issues/23)
+**Pull Request:** [#24](https://github.com/thisisanimesh01/FORGE/pull/24)
+**Baseline `main` SHA:** `f28da4fc9bbf4e3ed938a008815ada67cf3387b6`
+**Implementation Branch:** `engineering/forge-placement-readiness`
 
 ---
 
 ## 1. Executive Summary
 
-An independent post-development engineering audit, security verification, performance & defect-repair benchmarking pass, reproducible E2E demonstration, and placement-readiness consolidation was completed for FORGE (`0.1.0b1`) on Apple MacBook Air M1 (8 GB unified memory, macOS, Python 3.13.6). All critical and high-priority findings identified in the baseline audit were resolved without weakening security boundaries or tests.
+An independent post-development engineering audit, PR #24 review remediation, security verification, performance & defect-repair benchmarking pass, reproducible demonstration suite, and placement-readiness consolidation were completed for FORGE (`0.1.0b1`) on Apple MacBook Air M1 (8 GB unified memory, macOS, Python 3.13.6). All identified code, test-isolation, benchmark-methodology, and documentation-integrity gaps were resolved, while Docker-dependent runtime validations are transparently reported as blocked due to the absence of a running Docker daemon on the local host.
 
-## 2. Baseline vs. Final SHA
-
-- **Baseline `main` / `origin/main` SHA:** `f28da4fc9bbf4e3ed938a008815ada67cf3387b6`
-- **Branch:** `engineering/forge-placement-readiness`
-- **Commits prior to this report:** `4207347`, `2e6e099`, `b53a6e1`, `7063a46`, `d003610`
-
-## 3. Issues Discovered & BEFORE-vs-AFTER Comparison
+## 2. BEFORE-vs-AFTER Audit & PR #24 Remediation Status
 
 | Finding | Severity | BEFORE | AFTER | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| Environment-dependent unit test (`test_original_fixture_and_historical_audit_records_unchanged`) | P1 | Read developer-local `settings.db_path` in `cwd`, failing when empty `forge.sqlite3` existed | Isolated in `tmp_path` with seeded `WorkflowIntakeSpec` + 5 `EngineeringWorkflow` records | **Resolved** |
-| Missing standard `--version` / `-V` CLI flags | P1 | `forge --version` exited with code 2 | Root `@app.callback()` supports `--version` and `-V` alongside `forge version` | **Resolved** |
-| Duplicate `db_app = typer.Typer(...)` definition in `cli.py` | P3 | Redundant assignment at `cli.py:19-20` | Removed duplicate definition | **Resolved** |
-| Misleading `forge doctor` inference label for `fake` provider | P2 | Printed `Local Inference: [READY]` when `fake` mock active | Prints `[READY - OFFLINE MOCK]` when `fake` active | **Resolved** |
-| M1 8 GB Ollama model recommendations misaligned | P2 | README recommended 7B/8B models without tiered M1 8 GB guidance | Tiered recommendations (`qwen2.5:3b`, `qwen3:4b`, `qwen2.5-coder:7b`) + live benchmarks | **Resolved** |
-| Historical test count drift in README | P2 | Reported `2,169 passed, 2 skipped` | Updated to actual `2,170 passed, 8 skipped` offline (`3/3` live Ollama opt-in) | **Resolved** |
-| Oversized `app/forge/cli.py` (4,855 lines / 97 commands) | P2 | Monolithic CLI file | Documented as architectural debt; preserved stable CLI contracts | **Unresolved (Deferred)** |
-| Docker daemon unavailable in local macOS environment | Env | Docker socket absent (`docker.sock`) | Fail-closed policy verified; live Docker integration tests remain skipped locally | **Blocked by Environment** |
+| Environment-dependent unit test (`test_original_fixture_and_historical_audit_records_unchanged`) | P1 | Inspected developer-local `settings.db_path` without invoking repair | Isolated in `tmp_path`, executes actual controlled repair in scratch workspace, verifies target repo & 5 historical SQLite records remain unchanged | **Resolved** |
+| Missing `--version` / `-V` CLI flags & duplicate `db_app` | P1/P3 | `forge --version` exited 2; duplicate `db_app` in `cli.py` | Root `@app.callback()` supports `--version`/`-V`; duplicate removed; `forge doctor` labels `fake` as `[READY - OFFLINE MOCK]` | **Resolved** |
+| Simulated vs. runtime repair benchmark conflation (`repair_runner.py`) | P1 | `MagicMockSandbox` used unconditionally; `sandbox_available` inferred from `docker` binary presence | Added `verification_mode` (`simulated_mock` vs `docker_sandbox`) and opt-in `--docker` flag that probes real Docker daemon and fails closed (`SANDBOX_UNAVAILABLE`) | **Resolved** |
+| Simulation-only demo (`scripts/demo_e2e.py`) | P1 | Used `Fake*Adapter` without explicit simulation labeling or nonzero invariant exit | Explicitly labelled `demo_e2e.py` as orchestration simulation with nonzero exit on invariant failure; added `scripts/demo_real_repair.py` using production adapters & interactive approval (fails closed without Docker) | **Resolved** |
+| Incomplete `perf_ollama_qwen2.5_3b.json` | P2 | Contained only `small` and `concurrent_workflows` | Re-ran full 10-profile suite + `qwen2.5:3b` HTTP reuse and committed complete JSON | **Resolved** |
+| Unsupported/unqualified claims in README & docs | P2 | Unqualified simulated metrics, `80K+ LOC` without methodology, missing publication gate in Mermaid diagram | Qualified simulated vs Docker verification, documented `89,615` raw LOC counting command, added `PUBLICATION APPROVAL GATE` to Mermaid diagram | **Resolved** |
+| Oversized `app/forge/cli.py` (`4,873` lines) | P2 | Monolithic CLI module | Preserved CLI contracts; deferred modularization | **Unresolved (Deferred)** |
+| Docker runtime validation (`test_docker_sandbox_integration.py`, `--docker` benchmark, `demo_real_repair.py`) | Env | Docker daemon not running (`docker.sock` absent) | Verified fail-closed behavior (`SANDBOX_UNAVAILABLE`, exit 2); live container execution blocked locally | **Blocked by Environment** |
 
-## 4. Changes Implemented & Files Changed
+## 3. Test, Security & Supply Chain Evidence
 
-- `app/forge/cli.py`: Added `--version` / `-V` root callback, removed duplicate `db_app`, updated `forge doctor` inference badge for `fake`.
-- `tests/unit/test_deterministic_edit_anchoring.py`: Isolated `test_original_fixture_and_historical_audit_records_unchanged` to `tmp_path`.
-- `tests/unit/test_cli_smoke_imports.py`: Added `test_cli_version_flags_and_doctor_mock_label`.
-- `scripts/demo_e2e.py`: Added reproducible 10-step supervised engineering demonstration.
-- `docs/FORGE_PLACEMENT_BASELINE_AUDIT.md`: Recorded baseline snapshot and execution plan.
-- `docs/benchmarks/repair_offline.json`, `docs/benchmarks/repair_qwen2.5_3b.json`, `docs/benchmarks/perf_ollama_qwen2.5_3b.json`: Machine-readable benchmark outputs.
-- `README.md`: Updated badges, verified test/benchmark metrics, tiered M1 8 GB Ollama setup, E2E demo, and Python-only AST language depth disclosure.
-- `docs/PLACEMENT_READINESS.md`: Added project explanation, verified metrics, role-specific resume bullets, 30 interview Q&As, and 30s/1m/3m pitches.
-- `docs/FORGE_PLACEMENT_FINAL_AUDIT.md`: This final audit report.
+- **Full Offline Suite (`pytest tests -q`):** Executed after final code edits; exact counts recorded in final remediation report (`2,171` offline passing, `8` skipped when Docker/live-Ollama opt-in are off).
+- **Security Suite (`pytest tests/security/`):** `27 passed`.
+- **Live Local Ollama (`FORGE_LIVE_OLLAMA_TESTS=1 FORGE_LLM_MODEL=qwen2.5:3b`):** `3 passed`.
+- **Dependency Audit (`pip_audit -r requirements/constraints.txt`):** `No known vulnerabilities found` (`0` CVEs).
+- **Source & Git History Secret Scan:** Zero real credentials in tracked files or `git log --all`.
+- **Release Artifacts (`python -m build --no-isolation` + `scripts/verify_release_artifacts.py`):** Clean wheel & sdist with `0` forbidden files.
 
-## 5. Test Evidence
+## 4. Benchmark Evidence (Apple M1 8 GB, `docs/benchmarks/`)
 
-- **Full Offline Suite (`pytest tests -q`):** `2,170 passed, 8 skipped, 0 failed` (2,178 collected; skips: 3 Docker daemon tests, 3 opt-in Ollama live tests, 2 Docker-gated unit skips).
-- **Security Suite (`pytest tests/security/ -v`):** `27 passed` in `4.17s`.
-- **Phase 13 Autonomy/Recovery & Security (`test_phase13_m2_autonomy_recovery.py`, `test_phase13_m3_security_reliability.py`):** `92 passed` in `2.45s`.
-- **Live Local Ollama Integration (`FORGE_LIVE_OLLAMA_TESTS=1 FORGE_LLM_MODEL=qwen2.5:3b pytest tests/integration/test_ollama_live_validation.py`):** `3 passed` in `5.82s`.
-- **Compilation (`python -m compileall -q app/forge`):** Exit code `0`.
+- **Repository Intelligence ([perf_ollama_qwen2.5_3b.json](benchmarks/perf_ollama_qwen2.5_3b.json), 10 profiles, `iterations=3`, `warmup=1`):**
+  - `small` (15 modules): cold `134.18 ms`, warm `53.69 ms`, 1-file delta `59.02 ms`, cached context `3.85 ms`.
+  - `large` (250 modules): cold `2,321.79 ms`, warm `1,026.29 ms`, 1-file delta `964.57 ms`, cached context `31.01 ms`, peak `39.66 MB`.
+  - `concurrent_workflows`: 100 workflows/events/checkpoints `38.84 ms`, 8 threads x 40 workflows `12.45 ms`.
+  - `Ollama qwen2.5:3b` HTTP reuse: `106.83 ms` median vs `142.83 ms` fresh (~25% faster).
+- **Repair Benchmark (11 fixtures):**
+  - `simulated_mock` ([repair_offline.json](benchmarks/repair_offline.json)): `11/11` (`100.0%`) in `3.08s`.
+  - `simulated_mock` + `qwen2.5:3b` ([repair_qwen2.5_3b.json](benchmarks/repair_qwen2.5_3b.json)): `6/11` (`54.5%`) in `304.81s` (5 empty-diff 3B proposals rejected by budget validator; does not prove runtime correctness).
+  - `docker_sandbox` ([repair_docker_blocked.json](benchmarks/repair_docker_blocked.json)): **Blocked locally** (`10/11` runtime cases failed closed as `SANDBOX_UNAVAILABLE`).
 
-## 6. Security & Supply Chain Evidence
+## 5. Commands for Owner to Complete Blocked Docker Validation
 
-- **Dependency Audit (`pip_audit -r requirements/constraints.txt`):** `No known vulnerabilities found` (0 CVEs).
-- **Source & Git History Secret Scan:** Zero real credentials found across tracked files and `git log --all` (all pattern matches are regex definitions or synthetic `sk-...` test fixtures).
-- **Release Artifacts (`python -m build --no-isolation` + `scripts/verify_release_artifacts.py`):**
-  - `forge_core-0.1.0b1-py3-none-any.whl` (`920,883` bytes, `251` files, `0` forbidden) — `[PASSED]`
-  - `forge_core-0.1.0b1.tar.gz` (`1,145,868` bytes, `402` files, `0` forbidden) — `[PASSED]`
+```bash
+# 1. Start Docker Desktop / Docker Engine, then verify socket:
+docker info
 
-## 7. Performance & Defect-Repair Benchmark Evidence
+# 2. Run Docker sandbox & runtime isolation integration tests:
+pytest tests/integration/test_docker_sandbox_integration.py tests/integration/test_phase10_docker_runtime_isolation.py -v
 
-- **M1 8 GB Performance (`benchmark_phase13_m4_performance.py`, all 10 profiles, `equivalence_verified: True`):**
-  - `small` (15 modules): cold index `137.47 ms`, warm `54.53 ms`, 1-file delta `61.62 ms`, cached context `3.86 ms`.
-  - `large` (250 modules): cold index `2,295.04 ms`, warm `854.68 ms`, 1-file delta `875.13 ms`, cached context `32.79 ms`, peak `39.5 MB`.
-  - `concurrent_workflows`: 100 workflows/events/checkpoints `38.57 ms`, 8 threads x 40 workflows `10.85 ms`.
-  - `Ollama qwen2.5:3b` HTTP client reuse: `89.43 ms` median vs `116.24 ms` fresh client (~23% faster).
-- **Defect Repair Benchmark (11 fixtures):**
-  - **Offline deterministic (`forge-evaluator-v1`):** `11/11` (`100.0%`) outcome accuracy in `3.08s`.
-  - **Live Ollama (`qwen2.5:3b`):** `6/11` (`54.5%`) exact outcome match (`304.81s`), `100.0%` precision, `0.0%` false-fix rate, `0.0%` regression rate, `100.0%` scope compliance; 5 harder cases emitted empty diffs and were cleanly rejected fail-closed.
+# 3. Run real Docker-backed repair benchmark:
+forge benchmark repair --mode offline --docker --format markdown
 
-## 8. Demo Execution Results
+# 4. Run genuine interactive supervised repair demo (requires Docker + Ollama):
+python3 scripts/demo_real_repair.py --model qwen2.5:3b
+```
 
-`python3 scripts/demo_e2e.py` executed cleanly in an isolated temp directory:
-- `Architecture Mapped: 3 Python files, 3 symbols, 3 call edges, 1 module edges`
-- Halted at `AWAITING_HUMAN_APPROVAL` -> recorded digest-bound approval for OS principal -> `Final Workflow State: COMPLETED` (`7` stages)
-- `SHA-256 Event Chain Valid: True`, `Original Repo Clean: True`, `Target File Unchanged: True`, `External Publication: NOT PERFORMED`
+## 6. Release Recommendation
 
-## 9. Remaining Risks & Release Recommendation
-
-- **Remaining Risks:** Docker daemon was not running locally (live container tests skipped); `app/forge/cli.py` remains a 4,855-line monolith; AST deep analysis is Python-only.
-- **Release Recommendation:** **CONDITIONAL GO** for Supervised Beta (`0.1.0b1`) — ready for portfolio/placement presentation and PR review once GitHub Actions CI passes on `engineering/forge-placement-readiness` and the owner approves merge; live Docker container execution should be validated in a Docker-enabled host before tagging a public release.
+**CONDITIONAL GO** for Supervised Beta (`0.1.0b1`): all offline regression, security, packaging, and local Ollama checks pass and PR #24 is ready for owner review; live Docker container execution must be verified on a Docker-enabled host before tagging a public release.
