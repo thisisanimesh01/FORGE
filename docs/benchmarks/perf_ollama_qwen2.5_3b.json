@@ -1,0 +1,304 @@
+{
+  "benchmark": "FORGE Phase 13 M4 Performance & Scalability",
+  "environment": {
+    "timestamp_utc": "2026-12-24T16:41:47.256826+00:00",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "processor": "arm",
+    "cpu_count": 8,
+    "python_version": "3.13.6",
+    "git_version": "git version 2.50.1"
+  },
+  "config": {
+    "profiles": [
+      "small",
+      "concurrent_workflows"
+    ],
+    "iterations": 3,
+    "warmup": 1,
+    "include_ollama": true
+  },
+  "profiles": [
+    {
+      "profile": "small",
+      "spec": {
+        "num_modules": 15,
+        "lines_per_file": 35,
+        "depth": 2,
+        "fanout_imports": 1,
+        "cyclic_links": false
+      },
+      "stages": [
+        {
+          "median_ms": 331.73,
+          "p95_ms": 331.73,
+          "min_ms": 331.73,
+          "max_ms": 331.73,
+          "mean_ms": 331.73,
+          "stage": "acquire_repository",
+          "iterations": 1,
+          "warmup": 0,
+          "peak_memory_kb": 20943.7,
+          "throughput_ops_per_sec": 3.01
+        },
+        {
+          "median_ms": 36.07,
+          "p95_ms": 36.15,
+          "min_ms": 35.81,
+          "max_ms": 36.15,
+          "mean_ms": 36.01,
+          "stage": "detect_repository",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 15.8,
+          "throughput_ops_per_sec": 27.72,
+          "python_files": 25,
+          "total_lines": 1735
+        },
+        {
+          "median_ms": 60.91,
+          "p95_ms": 62.86,
+          "min_ms": 60.91,
+          "max_ms": 62.86,
+          "mean_ms": 61.56,
+          "stage": "build_symbol_index",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 1246.9,
+          "throughput_ops_per_sec": 16.42,
+          "symbols": 589
+        },
+        {
+          "median_ms": 67.23,
+          "p95_ms": 67.31,
+          "min_ms": 66.99,
+          "max_ms": 67.31,
+          "mean_ms": 67.18,
+          "stage": "build_call_graph",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 2096.1,
+          "throughput_ops_per_sec": 14.87,
+          "edges": 46
+        },
+        {
+          "median_ms": 106.11,
+          "p95_ms": 107.1,
+          "min_ms": 106.06,
+          "max_ms": 107.1,
+          "mean_ms": 106.42,
+          "stage": "build_module_graph",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 589.1,
+          "throughput_ops_per_sec": 9.42,
+          "edges": 16
+        },
+        {
+          "median_ms": 0.02,
+          "p95_ms": 0.03,
+          "min_ms": 0.01,
+          "max_ms": 0.03,
+          "mean_ms": 0.02,
+          "stage": "module_graph_detect_cycles_cached",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 1.1,
+          "throughput_ops_per_sec": 50000.0
+        },
+        {
+          "median_ms": 137.47,
+          "p95_ms": 139.16,
+          "min_ms": 135.05,
+          "max_ms": 139.16,
+          "mean_ms": 137.23,
+          "stage": "incremental_build_cold",
+          "iterations": 3,
+          "warmup": 0,
+          "peak_memory_kb": 2115.7,
+          "throughput_ops_per_sec": 7.27,
+          "cache_hits": 0,
+          "cache_misses": 25
+        },
+        {
+          "median_ms": 54.53,
+          "p95_ms": 55.48,
+          "min_ms": 53.91,
+          "max_ms": 55.48,
+          "mean_ms": 54.64,
+          "stage": "incremental_build_warm",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 2398.6,
+          "throughput_ops_per_sec": 18.34,
+          "cache_hits": 25,
+          "cache_hit_rate": 1.0
+        },
+        {
+          "median_ms": 61.62,
+          "p95_ms": 62.25,
+          "min_ms": 60.99,
+          "max_ms": 62.25,
+          "mean_ms": 61.62,
+          "stage": "incremental_build_1file_delta",
+          "iterations": 3,
+          "warmup": 0,
+          "peak_memory_kb": 2395.7,
+          "throughput_ops_per_sec": 16.23,
+          "cache_hits": 24,
+          "cache_misses": 1,
+          "cache_hit_rate": 0.96
+        },
+        {
+          "median_ms": 38.18,
+          "p95_ms": 38.58,
+          "min_ms": 38.1,
+          "max_ms": 38.58,
+          "mean_ms": 38.29,
+          "stage": "change_impact_analysis",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 328.9,
+          "throughput_ops_per_sec": 26.19
+        },
+        {
+          "median_ms": 63.17,
+          "p95_ms": 65.05,
+          "min_ms": 62.54,
+          "max_ms": 65.05,
+          "mean_ms": 63.59,
+          "stage": "context_build_cold",
+          "iterations": 3,
+          "warmup": 0,
+          "peak_memory_kb": 2472.7,
+          "throughput_ops_per_sec": 15.83,
+          "context_chars": 4351
+        },
+        {
+          "median_ms": 3.86,
+          "p95_ms": 3.91,
+          "min_ms": 3.85,
+          "max_ms": 3.91,
+          "mean_ms": 3.87,
+          "stage": "context_build_cached_repeat",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 34.8,
+          "throughput_ops_per_sec": 259.07
+        },
+        {
+          "median_ms": 127.2,
+          "p95_ms": 152.92,
+          "min_ms": 120.66,
+          "max_ms": 152.92,
+          "mean_ms": 133.59,
+          "stage": "diagnosis_rootcause_plan_shared_index",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 2701.7,
+          "throughput_ops_per_sec": 7.86
+        },
+        {
+          "median_ms": 40.36,
+          "p95_ms": 40.97,
+          "min_ms": 39.55,
+          "max_ms": 40.97,
+          "mean_ms": 40.29,
+          "stage": "repair_workspace_alloc_and_cleanup",
+          "iterations": 3,
+          "warmup": 0,
+          "peak_memory_kb": 26.4,
+          "throughput_ops_per_sec": 24.78
+        },
+        {
+          "median_ms": 6.89,
+          "p95_ms": 7.01,
+          "min_ms": 6.79,
+          "max_ms": 7.01,
+          "mean_ms": 6.9,
+          "stage": "verification_test_discovery",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 341.3,
+          "throughput_ops_per_sec": 145.14
+        }
+      ],
+      "equivalence_verified": true
+    },
+    {
+      "profile": "concurrent_workflows",
+      "stages": [
+        {
+          "median_ms": 38.57,
+          "p95_ms": 46.7,
+          "min_ms": 37.83,
+          "max_ms": 46.7,
+          "mean_ms": 41.03,
+          "stage": "db_100_workflows_events_checkpoints",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 244.0,
+          "throughput_ops_per_sec": 25.93,
+          "sqlite_connect_calls": 0
+        },
+        {
+          "median_ms": 7.83,
+          "p95_ms": 8.12,
+          "min_ms": 7.73,
+          "max_ms": 8.12,
+          "mean_ms": 7.89,
+          "stage": "db_100_workflow_reads",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 35.1,
+          "throughput_ops_per_sec": 127.71,
+          "sqlite_connect_calls": 0
+        },
+        {
+          "median_ms": 13.16,
+          "p95_ms": 13.26,
+          "min_ms": 13.03,
+          "max_ms": 13.26,
+          "mean_ms": 13.15,
+          "stage": "recovery_100_inspections",
+          "iterations": 3,
+          "warmup": 1,
+          "peak_memory_kb": 26.6,
+          "throughput_ops_per_sec": 75.99,
+          "sqlite_connect_calls": 0
+        },
+        {
+          "median_ms": 10.85,
+          "p95_ms": 14.18,
+          "min_ms": 10.78,
+          "max_ms": 14.18,
+          "mean_ms": 11.94,
+          "stage": "concurrent_8_threads_40_workflows",
+          "iterations": 3,
+          "warmup": 0,
+          "peak_memory_kb": 95.4,
+          "throughput_ops_per_sec": 92.17,
+          "sqlite_connect_calls": 24
+        }
+      ]
+    }
+  ],
+  "ollama_benchmark": {
+    "model": "qwen2.5:3b",
+    "api_base": "http://127.0.0.1:11434/v1",
+    "reused_shared_client": {
+      "median_ms": 89.43,
+      "p95_ms": 95.31,
+      "min_ms": 86.18,
+      "max_ms": 95.31,
+      "mean_ms": 90.31
+    },
+    "fresh_client_per_call": {
+      "median_ms": 116.24,
+      "p95_ms": 117.48,
+      "min_ms": 107.09,
+      "max_ms": 117.48,
+      "mean_ms": 113.6
+    }
+  }
+}
