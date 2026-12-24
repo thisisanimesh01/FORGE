@@ -522,3 +522,28 @@ def test_cli_provider_mode_without_provider_flag_fails():
     res = runner.invoke(app, ["benchmark", "repair", "--mode", "provider"])
     assert res.exit_code == 1
     assert "Provider evaluation mode requires explicit provider selection" in res.output
+
+
+def test_repair_benchmark_distinguishes_simulated_vs_docker_sandbox():
+    """Verify default offline mode labels simulated_mock and --docker fails closed when unavailable."""
+    sim_runner = RepairBenchmarkRunner()
+    sim_res = sim_runner.run_suite(mode="offline", fixture_filter="REP01_syntax_error")
+    assert sim_res.verification_mode == "simulated_mock"
+    assert sim_res.sandbox_available is False
+    assert sim_res.case_results[0].verification_mode == "simulated_mock"
+
+    class UnavailableSandbox:
+        def check_health(self):
+            return False, "Docker daemon unreachable"
+
+    blocked_runner = RepairBenchmarkRunner(sandbox=UnavailableSandbox())
+    blocked_res = blocked_runner.run_suite(
+        mode="offline",
+        fixture_filter="REP01_syntax_error",
+        use_docker_sandbox=True,
+    )
+    assert blocked_res.verification_mode == "docker_sandbox"
+    assert blocked_res.sandbox_available is False
+    assert blocked_res.case_results[0].observed_outcome == RepairOutcome.SANDBOX_UNAVAILABLE
+    assert blocked_res.case_results[0].outcome_matched is False
+    assert "Blocked:" in blocked_res.case_results[0].diagnostic

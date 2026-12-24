@@ -1108,6 +1108,11 @@ def benchmark_review(
     corpus: str = typer.Option("standard", "--corpus", "-c", help="Benchmark corpus: standard or heldout/adversarial"),
     output_format: str = typer.Option("markdown", "--format", help="Output format: markdown or json"),
     output_path: Optional[str] = typer.Option(None, "--output", "-o", help="Optional file path to export benchmark results"),
+    use_docker: bool = typer.Option(
+        False,
+        "--docker",
+        help="Execute actual fixture regression tests inside isolated Docker containers (fails closed if Docker is unavailable).",
+    ),
 ) -> None:
     """Execute review quality benchmarks evaluating precision, recall, and evidence calibration."""
     from forge.benchmarks.review_corpus import (
@@ -1176,6 +1181,11 @@ def benchmark_repair(
     model: Optional[str] = typer.Option(None, "--model", help="LLM model override"),
     output_format: str = typer.Option("markdown", "--format", help="Output format: markdown or json"),
     output_path: Optional[str] = typer.Option(None, "--output", "-o", help="Optional file path to export benchmark results"),
+    use_docker: bool = typer.Option(
+        False,
+        "--docker",
+        help="Execute actual fixture regression tests inside isolated Docker containers (fails closed if Docker is unavailable).",
+    ),
 ) -> None:
     """Execute repair quality benchmarks evaluating repair-plan quality, patch validation, and verification classification."""
     from forge.benchmarks.repair_corpus import RepairCorpusLoader
@@ -1214,6 +1224,7 @@ def benchmark_repair(
         provider=llm_inst,
         provider_name=provider_label,
         model_name=model_label,
+        use_docker_sandbox=use_docker,
     )
 
     is_json = output_format.lower() == "json"
@@ -2124,6 +2135,11 @@ def repair_benchmark_alias(
     model: Optional[str] = typer.Option(None, "--model", help="LLM model override"),
     output_format: str = typer.Option("markdown", "--format", help="Output format: markdown or json"),
     output_path: Optional[str] = typer.Option(None, "--output", "-o", help="Optional file path to export benchmark results"),
+    use_docker: bool = typer.Option(
+        False,
+        "--docker",
+        help="Execute actual fixture regression tests inside isolated Docker containers (fails closed if Docker is unavailable).",
+    ),
 ) -> None:
     """Execute the repair quality benchmark suite (alias for 'forge benchmark repair')."""
     benchmark_repair(

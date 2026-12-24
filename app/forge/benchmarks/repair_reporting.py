@@ -27,14 +27,24 @@ def repair_benchmark_to_markdown(result: RepairBenchmarkRunResult) -> str:
             return "N/A"
         return f"{val:.1%}"
 
+    sandbox_label = (
+        "YES (Real Docker Isolated)"
+        if result.sandbox_available
+        else (
+            "NO (Docker Unavailable — Blocked)"
+            if result.verification_mode == "docker_sandbox"
+            else "NO (Simulated Mock Verification — NOT runtime-verified)"
+        )
+    )
     lines = [
-        f"# FORGE Repair Quality Benchmark Report",
+        "# FORGE Repair Quality Benchmark Report",
         f"- **Benchmark Run ID**: `{result.benchmark_id}`",
         f"- **Schema Version**: `{result.schema_version}`",
         f"- **Evaluation Mode**: `{result.mode.upper()}`",
+        f"- **Verification Backend**: `{result.verification_mode}`",
         f"- **Provider / Model**: `{result.provider}` (`{result.model}`)",
         f"- **Duration**: `{result.duration_seconds:.2f}s`",
-        f"- **Sandbox Available**: `{'YES (Isolated)' if result.sandbox_available else 'NO (Simulated/Fail-Closed)'}`",
+        f"- **Sandbox Available**: `{sandbox_label}`",
         "",
         "## 1. Aggregate Quality Metrics",
         "",

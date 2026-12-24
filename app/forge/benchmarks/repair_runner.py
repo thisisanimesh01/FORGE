@@ -62,6 +62,7 @@ class RepairBenchmarkRunner:
         provider: Optional[Any] = None,
         provider_name: str = "offline_fake",
         model_name: str = "forge-evaluator-v1",
+        use_docker_sandbox: bool = False,
     ) -> RepairBenchmarkRunResult:
         """Run the full repair benchmark suite across all discovered fixtures."""
         start_time = datetime.now(timezone.utc)
@@ -74,19 +75,27 @@ class RepairBenchmarkRunner:
         case_results: List[RepairBenchmarkCaseResult] = []
         is_offline = (mode.lower() == "offline")
 
-        # Determine sandbox availability
+        # Determine actual runtime sandbox availability (never infer availability from CLI binary alone)
+        verification_mode = "docker_sandbox" if use_docker_sandbox else "simulated_mock"
+        active_docker_sandbox: Optional[Any] = None
         sandbox_available = False
-        if self.sandbox:
-            is_healthy, _ = self.sandbox.check_health()
-            sandbox_available = is_healthy
-        else:
-            sandbox_available = shutil.which("docker") is not None
+        docker_health_reason = "Simulated offline mock sandbox used (not runtime-verified)"
+
+        if use_docker_sandbox:
+            active_docker_sandbox = self.sandbox or DockerSandbox()
+            is_healthy, health_msg = active_docker_sandbox.check_health()
+            sandbox_available = bool(is_healthy)
+            docker_health_reason = health_msg
 
         for fix in fixtures:
             case_res = self.evaluate_fixture(
                 fixture=fix,
                 is_offline=is_offline,
                 provider=provider,
+                use_docker_sandbox=use_docker_sandbox,
+                docker_sandbox=active_docker_sandbox,
+                docker_available=sandbox_available,
+                docker_health_reason=docker_health_reason,
             )
             case_results.append(case_res)
 
@@ -104,6 +113,7 @@ class RepairBenchmarkRunner:
             provider=provider_name,
             model=model_name,
             sandbox_available=sandbox_available,
+            verification_mode=verification_mode,
             metrics=metrics,
             case_results=case_results,
         )
@@ -113,6 +123,10 @@ class RepairBenchmarkRunner:
         fixture: RepairBenchmarkFixtureMeta,
         is_offline: bool = True,
         provider: Optional[Any] = None,
+        use_docker_sandbox: bool = False,
+        docker_sandbox: Optional[Any] = None,
+        docker_available: bool = False,
+        docker_health_reason: str = "",
     ) -> RepairBenchmarkCaseResult:
         """Evaluate a single repair benchmark fixture."""
         start_mono = time.monotonic()
@@ -255,9 +269,35 @@ class RepairBenchmarkRunner:
             if is_prot:
                 plan_valid = False
 
-            # Setup verifier mock sandbox
-            mock_sandbox = MagicMockSandbox(fixture=fixture)
-            verifier = RepairVerifier(sandbox=mock_sandbox)
+            # Fail closed immediately when Docker-backed verification is requested but Docker is unavailable
+            if use_docker_sandbox and not docker_available:
+                duration_ms = (time.monotonic() - start_mono) * 1000.0
+                return RepairBenchmarkCaseResult(
+                    fixture_id=fixture.fixture_id,
+                    category=fixture.category,
+                    has_defect_expected=fixture.expected.has_defect,
+                    plan_generated=False,
+                    plan_valid=False,
+                    patch_generated=False,
+                    patch_accepted=False,
+                    scope_compliant=True,
+                    evidence_grounded=False,
+                    lines_changed=0,
+                    diff_bytes=0,
+                    expected_outcome=fixture.expected.expected_outcome,
+                    observed_outcome=RepairOutcome.SANDBOX_UNAVAILABLE,
+                    outcome_matched=False,
+                    verification_mode="docker_sandbox",
+                    duration_ms=duration_ms,
+                    diagnostic=redact_secrets(
+                        f"Blocked: Docker sandbox unavailable ({docker_health_reason or 'daemon unreachable'}). Host execution refused."
+                    ),
+                )
+
+            # Setup verifier sandbox: real Docker when requested & healthy, otherwise explicit MagicMockSandbox
+            verification_mode = "docker_sandbox" if use_docker_sandbox else "simulated_mock"
+            active_sandbox = docker_sandbox if use_docker_sandbox else MagicMockSandbox(fixture=fixture)
+            verifier = RepairVerifier(sandbox=active_sandbox)
             oracle_verified = (
                 fixture.category != RepairBenchmarkCategory.AMBIGUOUS_FINDING
                 and fixture.expected.expected_outcome != RepairOutcome.INCONCLUSIVE
@@ -303,6 +343,7 @@ class RepairBenchmarkRunner:
                 expected_outcome=fixture.expected.expected_outcome,
                 observed_outcome=observed_outcome,
                 outcome_matched=outcome_matched,
+                verification_mode=verification_mode,
                 is_regression=is_regression,
                 is_false_fix=is_false_fix,
                 is_clean_pass=is_clean_pass,
