@@ -604,8 +604,8 @@ def test_provider_failures_without_cloud_fallback(tmp_path: Path):
 # =============================================================================
 
 def test_original_fixture_and_historical_audit_records_unchanged(tmp_path: Path):
-    """11. Verifies target repository fixture and pre-existing SQLite workflow records remain untouched."""
-    repo, finding, _ = _setup_test_repo(tmp_path)
+    """11. Executes a controlled repair workflow and verifies target repo and historical SQLite records remain untouched."""
+    repo, finding, evidence = _setup_test_repo(tmp_path)
     head_before = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"],
         check=True,
@@ -613,6 +613,7 @@ def test_original_fixture_and_historical_audit_records_unchanged(tmp_path: Path)
         text=True,
     ).stdout.strip()
     calc_sha_before = hashlib.sha256((repo / "calculator.py").read_bytes()).hexdigest()
+    test_sha_before = hashlib.sha256((repo / "tests" / "test_calculator.py").read_bytes()).hexdigest()
 
     # Seed an isolated SQLite store with 5 pre-existing historical workflow records
     from datetime import datetime, timezone
@@ -627,6 +628,7 @@ def test_original_fixture_and_historical_audit_records_unchanged(tmp_path: Path)
     db_path = tmp_path / "isolated_audit.sqlite3"
     store = ForgeStore(db_path=db_path)
     now = datetime.now(timezone.utc)
+    baseline_records = {}
     for idx in range(5):
         intake = WorkflowIntakeSpec(
             intake_id=f"intake_hist_{idx}",
@@ -653,8 +655,49 @@ def test_original_fixture_and_historical_audit_records_unchanged(tmp_path: Path)
             updated_at=now,
         )
         store.save_engineering_workflow(wf)
+        baseline_records[wf.workflow_id] = (
+            wf.intake_id,
+            wf.target_repo,
+            wf.base_commit_sha,
+            wf.state,
+            wf.version,
+        )
 
-    # Confirm original fixture repo and pre-existing SQLite records remain intact
+    # Execute an actual controlled repair workflow in an isolated disposable workspace
+    anchor = resolve_source_anchor(
+        repo_path=repo,
+        target_file="calculator.py",
+        base_commit_sha=head_before,
+        finding=finding,
+        evidence_records=evidence,
+    )
+    assert anchor.status == AnchorResolutionStatus.RESOLVED
+    valid_patch, diff_text, reasons, _ = construct_patch_from_edit_anchor(
+        anchor=anchor,
+        replacement_content="    if b == 0:\n        raise ZeroDivisionError('Cannot divide by zero')\n    return a / b",
+        repo_path=repo,
+    )
+    assert valid_patch is True, f"Expected valid patch, got: {reasons}"
+
+    scratch, cleanup = prepare_disposable_workspace(
+        target_repo=repo,
+        base_commit_sha=head_before,
+        scratch_parent=tmp_path,
+    )
+    try:
+        applied, apply_msg = apply_unified_diff_to_file(scratch / "calculator.py", diff_text)
+        assert applied is True, apply_msg
+        res_after = subprocess.run(
+            [sys.executable, "-m", "unittest", "tests/test_calculator.py"],
+            cwd=scratch,
+            capture_output=True,
+            text=True,
+        )
+        assert res_after.returncode == 0, f"Repaired scratch test failed: {res_after.stderr}"
+    finally:
+        cleanup()
+
+    # Confirm original fixture repo and pre-existing SQLite records remain completely intact
     head_after = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "HEAD"],
         check=True,
@@ -670,9 +713,18 @@ def test_original_fixture_and_historical_audit_records_unchanged(tmp_path: Path)
     ).stdout.strip()
     assert git_status == "", "Fixture worktree must remain clean"
     assert hashlib.sha256((repo / "calculator.py").read_bytes()).hexdigest() == calc_sha_before
+    assert hashlib.sha256((repo / "tests" / "test_calculator.py").read_bytes()).hexdigest() == test_sha_before
 
     wfs = store.list_engineering_workflows()
-    assert len(wfs) >= 5, "Historical workflow records in SQLite must be preserved"
+    assert len(wfs) == 5, "Historical workflow records in SQLite must be preserved"
+    for wf in wfs:
+        assert baseline_records[wf.workflow_id] == (
+            wf.intake_id,
+            wf.target_repo,
+            wf.base_commit_sha,
+            wf.state,
+            wf.version,
+        )
 
 
 # =============================================================================
