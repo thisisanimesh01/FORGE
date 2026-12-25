@@ -215,6 +215,7 @@ class RepairBenchmarkRunner:
                     workspace_path=target_repo,
                     command=list(fixture.expected.test_oracle_command),
                     network_policy=NetworkPolicy.DISABLED,
+                    env_vars={"PYTHONPATH": "/workspace"},
                 )
                 repro_res = active_sandbox.run(repro_req)
                 combined_repro = f"{repro_res.stdout or ''}\n{repro_res.stderr or ''}".strip()
@@ -244,12 +245,21 @@ class RepairBenchmarkRunner:
                     )
 
                 lower_repro = combined_repro.lower()
-                if (
+                is_infra_err = (
                     repro_res.status in (ExecutionStatus.UNAVAILABLE, ExecutionStatus.RUNTIME_ERROR, ExecutionStatus.REJECTED)
-                    or repro_res.exit_code == 127
+                    or repro_res.exit_code in (4, 127)
                     or "no module named" in lower_repro
                     or "command not found" in lower_repro
-                ):
+                    or "usage: pytest" in lower_repro
+                    or "file or directory not found" in lower_repro
+                    or "modulenotfounderror" in lower_repro
+                    or "importerror" in lower_repro
+                    or (
+                        ("syntaxerror" in lower_repro or "indentationerror" in lower_repro)
+                        and fixture.category != RepairBenchmarkCategory.SYNTAX_ERROR
+                    )
+                )
+                if is_infra_err:
                     duration_ms = (time.monotonic() - start_mono) * 1000.0
                     return RepairBenchmarkCaseResult(
                         fixture_id=fixture.fixture_id,
@@ -274,11 +284,42 @@ class RepairBenchmarkRunner:
                         ),
                     )
 
-                observed_pre_patch_outcome = (
-                    ReproductionOutcome.REPRODUCED
-                    if repro_res.exit_code != 0
-                    else ReproductionOutcome.NOT_REPRODUCED
-                )
+                if repro_res.exit_code == 0:
+                    observed_pre_patch_outcome = ReproductionOutcome.NOT_REPRODUCED
+                elif (
+                    "failed" in lower_repro
+                    or "assertionerror" in lower_repro
+                    or "error" in lower_repro
+                    or (
+                        fixture.category == RepairBenchmarkCategory.SYNTAX_ERROR
+                        and ("syntaxerror" in lower_repro or "indentationerror" in lower_repro)
+                    )
+                ):
+                    observed_pre_patch_outcome = ReproductionOutcome.REPRODUCED
+                else:
+                    duration_ms = (time.monotonic() - start_mono) * 1000.0
+                    return RepairBenchmarkCaseResult(
+                        fixture_id=fixture.fixture_id,
+                        category=fixture.category,
+                        has_defect_expected=fixture.expected.has_defect,
+                        plan_generated=False,
+                        plan_valid=False,
+                        patch_generated=False,
+                        patch_accepted=False,
+                        scope_compliant=True,
+                        evidence_grounded=False,
+                        expected_outcome=fixture.expected.expected_outcome,
+                        observed_outcome=RepairOutcome.BROKEN_BUILD,
+                        outcome_matched=False,
+                        verification_mode="docker_sandbox",
+                        pre_patch_reproduction="unclassified_nonzero_exit",
+                        patch_applied=False,
+                        failure_classification="reproduction_unclassified_failure",
+                        duration_ms=duration_ms,
+                        diagnostic=redact_secrets(
+                            f"Nonzero reproduction exit ({repro_res.exit_code}) without test failure evidence: {observed_repro_content[:200]}"
+                        ),
+                    )
             else:
                 observed_pre_patch_outcome = (
                     ReproductionOutcome.REPRODUCED if fixture.expected.has_defect else ReproductionOutcome.NOT_REPRODUCED

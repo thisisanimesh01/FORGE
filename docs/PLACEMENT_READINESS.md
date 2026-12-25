@@ -31,8 +31,9 @@
 
 ## C. Verified Metrics (Observed on Apple MacBook Air M1, 8 GB RAM)
 
-- **Offline Test Suite:** `2,171 passed, 8 skipped, 0 failed` (`2,179` collected; 3 Docker daemon tests skipped when Docker is stopped, 3 opt-in Ollama live tests, 2 Docker-gated unit skips).
-- **Live Local Ollama Integration (`FORGE_LIVE_OLLAMA_TESTS=1`, `qwen2.5:3b`):** `3/3 passed` in `5.82s`.
+- **Offline Test Suite:** `2,182 passed, 8 skipped, 0 failed` (`2,190` collected).
+- **Real Docker Integration (`FORGE_DOCKER_TESTS=1`):** `3/3 passed` in `11.83s` (`test_docker_sandbox_integration.py` + `test_phase10_docker_runtime_isolation.py`).
+- **Live Local Ollama Integration (`FORGE_LIVE_OLLAMA_TESTS=1`, `qwen2.5:3b`):** `3/3 passed` in `4.73s`.
 - **Dependency Vulnerability Audit (`pip-audit -r requirements/constraints.txt`):** `0` known vulnerabilities.
 - **Repository Intelligence Performance ([perf_ollama_qwen2.5_3b.json](benchmarks/perf_ollama_qwen2.5_3b.json), all 10 profiles, `iterations=3`, `warmup=1`):**
   - Small repo (15 modules): cold index `134.18 ms`, warm `53.69 ms`, 1-file delta `59.02 ms`, cached context `3.85 ms` (`259.74 rps`).
@@ -41,15 +42,15 @@
   - Local Ollama `qwen2.5:3b` HTTP client reuse: `106.83 ms` median vs `142.83 ms` fresh client (~25% faster).
 - **Defect Repair Benchmark (11 fixtures — Simulated Verification vs. Docker Runtime):**
   - *Simulated mock verification (`verification_mode=simulated_mock`, `MagicMockSandbox`):* `11/11` (`100.0%`) in deterministic offline mode (`3.08s`); `6/11` (`54.5%`) with live `qwen2.5:3b` synthesis (`304.81s`, 5 empty-diff 3B proposals rejected by budget validator). Simulated verification does **not** prove runtime patch correctness.
-  - *Docker-backed verification (`--docker`, `verification_mode=docker_sandbox`):* **Blocked locally** because Docker daemon was not running (`10/11` runtime-dependent fixtures fail closed as `SANDBOX_UNAVAILABLE`).
-- **Explicit Limitations:** Docker runtime verification and `scripts/demo_real_repair.py` remain blocked until executed on a host with Docker running; Python-only AST depth; `cli.py` is a 4,873-line module; raw Python LOC in `app/forge` is `89,615` (`find app/forge -name "*.py" -print0 | xargs -0 wc -l`).
+  - *Docker-backed verification (`FORGE_DOCKER_IMAGE=forge-runner:py311`, `verification_mode=docker_sandbox`):* **11/11 (`100.0%`, `60.01s`)** in [repair_docker_offline.json](benchmarks/repair_docker_offline.json) executing real pre-patch reproduction and post-patch regression checks inside `--network none` containers. Concurrent Docker + `qwen2.5:3b` on 8 GB M1 hits `docker info` timeouts (`sandbox_unavailable` fail-closed).
+- **Explicit Limitations:** `python:3.11-slim` lacks `pytest` (use `forge-runner:py311`); concurrent Docker + Ollama on 8 GB M1 RAM exceeds `docker info` latency bounds; Python-only AST depth; `cli.py` is a 4,873-line module; raw Python LOC in `app/forge` is `89,615` (`find app/forge -name "*.py" -print0 | xargs -0 wc -l`).
 
 ---
 
 ## D. Role-Specific Resume Bullet Points (Evidence-Backed)
 
 ### Software Engineer / Software Development Engineer
-- Engineered **FORGE**, an ~89.6K-LOC (`find app/forge -name "*.py" | xargs wc -l`) local-first debugging and repair platform in Python 3.11–3.13 with an 18-state orchestration engine, validated by **2,171 passing offline tests** and **0 known CVEs** (`pip-audit`).
+- Engineered **FORGE**, an ~89.6K-LOC (`find app/forge -name "*.py" | xargs wc -l`) local-first debugging and repair platform in Python 3.11–3.13 with an 18-state orchestration engine, validated by **2,182 passing offline tests**, **3/3 Docker integration tests**, and **0 known CVEs** (`pip-audit`).
 - Built an incremental Python AST indexer, call-graph, and module dependency-graph pipeline achieving **1,026.29 ms** warm indexing on 250-module repositories and **3.85–31.01 ms** cached context retrieval.
 
 ### AI Systems Engineer

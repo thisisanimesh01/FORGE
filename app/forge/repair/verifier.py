@@ -338,7 +338,6 @@ class RepairVerifier:
 
         # Base SHA validation against observed repository HEAD when target is a Git worktree
         try:
-            observed_sha = plan.base_commit_sha
             if (target_resolved / ".git").exists():
                 import subprocess as _subprocess
                 git_res = _subprocess.run(
@@ -347,8 +346,14 @@ class RepairVerifier:
                     text=True,
                     timeout=5.0,
                 )
-                if git_res.returncode == 0 and git_res.stdout.strip():
-                    observed_sha = git_res.stdout.strip()
+                if git_res.returncode != 0 or not git_res.stdout.strip():
+                    raise StaleBaseRevisionError(
+                        f"Unable to verify observed Git HEAD for '{target_resolved}': "
+                        f"{git_res.stderr.strip() or 'git rev-parse HEAD failed'}"
+                    )
+                observed_sha = git_res.stdout.strip()
+            else:
+                observed_sha = plan.base_commit_sha
             validate_base_sha(observed_sha, plan.base_commit_sha)
         except Exception as e:
             return self._build_result(
@@ -533,6 +538,7 @@ class RepairVerifier:
                 workspace_path=disposable_workspace,
                 command=valid_cmd,
                 limits=limits,
+                env_vars={"PYTHONPATH": "/workspace"},
                 read_only_workspace=True,
                 provenance=f"forge:repair:{plan.plan_id}",
             )

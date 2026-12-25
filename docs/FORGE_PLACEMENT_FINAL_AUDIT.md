@@ -20,11 +20,14 @@ An independent post-development engineering audit, PR #24 review remediation, se
 | Production approval ledger & canonical digest binding (`demo_real_repair.py`) | **Verified complete** | Fixed 12-arg `ApprovalLedger.record_approval(...)`, canonical 9-field digest, pre-execution re-verification, `record_consumed`, and `store.list_repair_attempts`; 9/9 tests in `tests/unit/test_demo_real_repair.py`. |
 | Single authoritative repair verification path & stale-SHA check (`verifier.py`) | **Verified complete** | Fixed `validate_base_sha(observed_sha, plan.base_commit_sha)` against `git rev-parse HEAD`; eliminated duplicate patching in `demo_real_repair.py`; 13/13 tests in `tests/unit/test_deterministic_edit_anchoring.py`. |
 | Honest simulated vs. Docker repair benchmark (`repair_runner.py`, `repair_models.py`) | **Verified complete** | Added `verification_mode`, `--docker` flag, observed pre-patch reproduction inside sandbox, and infra-error rejection; 31/31 tests in `tests/unit/test_phase4_m3_repair_benchmarks.py`. |
-| Full offline regression & security test suite (`pytest tests`) | **Verified complete** | Offline unit, security, orchestration, recovery, demo, and benchmark suites pass with 0 failures. |
-| Live local Ollama integration (`qwen2.5:3b`) | **Verified complete** | 3/3 live tests pass (`test_ollama_live_validation.py`); HTTP client reuse & 10-profile benchmark committed in `docs/benchmarks/perf_ollama_qwen2.5_3b.json`. |
+| Full offline regression & security test suite (`pytest tests`) | **Verified complete** | `2,182 passed, 8 skipped, 0 failed` (`2,190` collected). |
+| Live Docker container integration (`FORGE_DOCKER_TESTS=1`) | **Verified complete** | `3/3 passed` in `11.83s` (`test_docker_sandbox_integration.py`, `test_phase10_docker_runtime_isolation.py`). |
+| Real Docker-backed offline repair benchmark (`forge-runner:py311`) | **Verified complete** | `11/11` (`100.0%`, `60.01s`) in `docs/benchmarks/repair_docker_offline.json`. |
+| Live local Ollama integration (`qwen2.5:3b`) | **Verified complete** | `3/3 passed` in `4.73s` (`test_ollama_live_validation.py`); 10-profile benchmark in `docs/benchmarks/perf_ollama_qwen2.5_3b.json`. |
+| Concurrent Docker + `qwen2.5:3b` on 8 GB M1 & interactive `demo_real_repair.py` | **Partially verified** | Concurrent Docker + Ollama on 8 GB M1 exceeds 15s `docker info` timeout (`sandbox_unavailable` fail-closed); `demo_real_repair.py` 9/9 branches verified via controlled doubles; interactive human approval reserved for operator TTY. |
 | Supply chain, compilation & release artifact verification | **Verified complete** | `pip_audit` 0 CVEs; `compileall` exit 0; `wheel` & `sdist` pass `scripts/verify_release_artifacts.py` with 0 forbidden files. |
 | GitHub Actions CI matrix (Python 3.11, 3.12, 3.13) | **Verified complete** | All 3 matrix jobs pass on PR #24. |
-| Live Docker container integration & `--docker` repair benchmark | **Blocked by environment** | Local macOS host has no running Docker daemon (`docker.sock` absent); fail-closed `SANDBOX_UNAVAILABLE` / exit `2` verified. |
+| Live Docker container integration & `--docker` repair benchmark | **Verified complete** | Verified against Docker Engine `29.9.2` with `forge-runner:py311` (`python:3.11-slim` lacks `pytest`). |
 | `app/forge/cli.py` modularization (`4,873` lines) | **Deferred with rationale** | Preserved stable CLI contracts and import paths during beta validation; recommended post-`0.1.0b1` split into `app/forge/cli/` submodules. |
 | Line/branch coverage measurement | **Not applicable** | `coverage` / `pytest-cov` not installed in `.venv`; avoided adding unnecessary dependencies per directive constraints. |
 
@@ -45,7 +48,8 @@ An independent post-development engineering audit, PR #24 review remediation, se
 - **Repair Benchmark (11 fixtures):**
   - `simulated_mock` ([repair_offline.json](benchmarks/repair_offline.json)): `11/11` (`100.0%`) in `3.08s`.
   - `simulated_mock` + `qwen2.5:3b` ([repair_qwen2.5_3b.json](benchmarks/repair_qwen2.5_3b.json)): `6/11` (`54.5%`) in `304.81s` (5 empty-diff 3B proposals rejected by budget validator; does not prove runtime correctness).
-  - `docker_sandbox` ([repair_docker_blocked.json](benchmarks/repair_docker_blocked.json)): **Blocked locally** (`10/11` runtime cases failed closed as `SANDBOX_UNAVAILABLE`).
+  - `docker_sandbox` offline ([repair_docker_offline.json](benchmarks/repair_docker_offline.json), `forge-runner:py311`): **11/11 (`100.0%`, `60.01s`)** with real pre-patch reproduction and post-patch regression checks inside `--network none` containers.
+  - `docker_sandbox` + `qwen2.5:3b` ([repair_docker_qwen2.5_3b.json](benchmarks/repair_docker_qwen2.5_3b.json)): Concurrent Docker Desktop + `qwen2.5:3b` on 8 GB M1 RAM caused `docker info` timeouts (`sandbox_unavailable` fail-closed).
 
 ## 5. Commands for Owner to Complete Blocked Docker Validation
 
@@ -58,4 +62,4 @@ python3 scripts/demo_real_repair.py --model qwen2.5:3b
 
 ## 6. Release Recommendation
 
-**CONDITIONAL GO** for Supervised Beta (`0.1.0b1`): all offline regression, security, packaging, and local Ollama checks pass and PR #24 is ready for owner review; live Docker container execution must be verified on a Docker-enabled host before tagging a public release.
+**CONDITIONAL GO** for Supervised Beta (`0.1.0b1`): all offline regression (`2,182` passed), security, packaging, real Docker integration (`3/3`), real Docker repair benchmark (`11/11` with `forge-runner:py311`), and local Ollama (`3/3`) checks pass; interactive `demo_real_repair.py` execution with human operator approval and concurrent Docker + LLM benchmarking on 16 GB+ hardware remain for final operator sign-off.

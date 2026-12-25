@@ -88,7 +88,7 @@ class DockerSandbox:
                 [self.docker_binary, "info", "--format", "{{.ServerVersion}}"],
                 capture_output=True,
                 text=True,
-                timeout=5.0,
+                timeout=15.0,
             )
             if res.returncode != 0:
                 err_msg = res.stderr.strip() or "Docker daemon not responding"
@@ -106,7 +106,7 @@ class DockerSandbox:
                     [self.docker_binary, "image", "inspect", self.docker_image],
                     capture_output=True,
                     text=True,
-                    timeout=5.0,
+                    timeout=15.0,
                 )
                 if img_res.returncode != 0:
                     return False, f"Docker daemon reachable (Version: {version}), but sandbox image '{self.docker_image}' is not in local cache (run 'docker pull {self.docker_image}')"

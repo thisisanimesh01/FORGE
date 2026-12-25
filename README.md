@@ -8,7 +8,7 @@
 
 FORGE (**F**ind bugs, **O**bserve and understand code, **R**epair defects, **G**enerate and verify tests, **E**ngineer pull requests) is a local-first, human-supervised software engineering intelligence platform. FORGE coordinates end-to-end defect investigation, causal root-cause analysis, digest-bound repair planning, and container-isolated regression verification under strict human governance.
 
-> **Current Release Status:** `0.1.0b1` (Supervised Beta) · **Verified Offline Suite:** `2,171 passed, 8 skipped, 0 failed` (Python 3.13.6) · **Supply Chain:** `0` known CVEs (`pip-audit`) · **Local Ollama Integration:** `3/3` live tests passing (`qwen2.5:3b`) · **Docker Runtime Validation:** Blocked locally (Docker daemon not running; fail-closed verified)
+> **Current Release Status:** `0.1.0b1` (Supervised Beta) · **Verified Offline Suite:** `2,182 passed, 8 skipped, 0 failed` (Python 3.13.6) · **Supply Chain:** `0` known CVEs (`pip-audit`) · **Local Ollama Integration:** `3/3` live tests passing (`qwen2.5:3b`) · **Docker Runtime Validation:** `3/3` `FORGE_DOCKER_TESTS=1` tests passing + `11/11` real Docker-backed repair benchmark passing (`forge-runner:py311`)
 
 ### Verified Benchmark Highlights (Apple M1, 8 GB RAM)
 - **Repository Intelligence (`perf_ollama_qwen2.5_3b.json`, all 10 profiles):** On 250-module Python repos (`large`), cold incremental index `2,321.79 ms`, warm `1,026.29 ms`, 1-file delta `964.57 ms`, cached context retrieval `31.01 ms` (`3.85 ms` on `small`).
@@ -16,7 +16,7 @@ FORGE (**F**ind bugs, **O**bserve and understand code, **R**epair defects, **G**
 - **Local Ollama HTTP Reuse (`qwen2.5:3b`):** `106.83 ms` median with shared client vs `142.83 ms` fresh client (~25% lower overhead).
 - **Repair Benchmark (Simulated Verification vs. Docker Runtime):**
   - *Simulated mock verification (`verification_mode=simulated_mock`):* `11/11` (`100.0%`) in deterministic offline mode; `6/11` (`54.5%`) exact outcome match with live `qwen2.5:3b` synthesis (5 empty-diff 3B proposals rejected by budget validator). Because `simulated_mock` uses `MagicMockSandbox`, these runs do **not** establish real runtime repair correctness.
-  - *Docker-backed verification (`--docker`, `verification_mode=docker_sandbox`):* **Blocked locally** (Docker daemon unreachable; `10/11` runtime-dependent fixtures fail closed as `SANDBOX_UNAVAILABLE` with zero host fallback).
+  - *Docker-backed verification (`FORGE_DOCKER_IMAGE=forge-runner:py311`, `verification_mode=docker_sandbox`):* **11/11 (`100.0%`, `60.01s`)** in [repair_docker_offline.json](docs/benchmarks/repair_docker_offline.json) executing real pre-patch reproduction and post-patch regression checks inside `--network none` non-root containers. (Note: `python:3.11-slim` lacks `pytest`; use `forge-runner:py311`. Running Docker Desktop + `qwen2.5:3b` concurrently on 8 GB M1 memory triggers fail-closed `SANDBOX_UNAVAILABLE` timeouts on `docker info`.)
 
 ---
 
@@ -184,8 +184,8 @@ forge benchmark repair --mode offline --format markdown          # simulated_moc
 forge benchmark repair --mode offline --docker --format markdown # real Docker (fails closed if Docker stopped)
 ```
 
-- **Test Status (Python 3.13.6 on Apple M1):** `2,171 passed, 8 skipped, 0 failed` offline (3 Docker daemon tests skipped when Docker is stopped; 3 opt-in Ollama live tests pass `3/3` when enabled; 2 Docker-gated unit skips).
-- **Repair Benchmark (`qwen2.5:3b` on M1 8 GB):** Under `simulated_mock` verification (`MagicMockSandbox`), `11/11` (`100.0%`) in offline mode and `6/11` (`54.5%`) with live `qwen2.5:3b` synthesis (5 empty-diff 3B proposals rejected by budget validator; does **not** establish runtime repair correctness). Under `--docker` (`docker_sandbox`), blocked locally because Docker is not running (`10/11` runtime cases fail closed as `SANDBOX_UNAVAILABLE`).
+- **Test Status (Python 3.13.6 on Apple M1):** `2,182 passed, 8 skipped, 0 failed` offline (`2,190` collected); `3/3` `FORGE_DOCKER_TESTS=1` Docker isolation tests passing (`11.83s`); `3/3` `FORGE_LIVE_OLLAMA_TESTS=1` tests passing (`4.73s`).
+- **Repair Benchmark (`qwen2.5:3b` / `forge-runner:py311` on M1 8 GB):** Under `simulated_mock` verification (`MagicMockSandbox`), `11/11` (`100.0%`) in offline mode and `6/11` (`54.5%`) with live `qwen2.5:3b` synthesis (does **not** establish runtime repair correctness). Under `--docker` (`forge-runner:py311`), offline deterministic mode achieves **11/11 (`60.01s`)** real container verification; concurrent Docker + `qwen2.5:3b` on 8 GB RAM hits `docker info` timeouts (`sandbox_unavailable` fail-closed).
 - **Codebase Size Methodology:** `89,615` raw Python lines in `app/forge` (`find app/forge -name "*.py" -print0 | xargs -0 wc -l`).
 - **Language Support Depth:** Deep AST symbol indexing, call graphs, module dependency graphs, change-impact analysis, and AST semantic verification are supported for **Python 3.11–3.13**. Other languages receive file-type breakdown and text/diff inspection only.
 

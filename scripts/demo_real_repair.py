@@ -205,21 +205,27 @@ def verify_persisted_authorization(
 def execute_real_repair_workflow(
     *,
     model: str = "qwen2.5:3b",
+    docker_image: Optional[str] = None,
     docker_checker: Callable[[str], DiagnosticCheck] = check_docker_environment,
     llm_checker: Callable[[ForgeSettings, float], DiagnosticCheck] = check_llm_provider,
-    sandbox_factory: Callable[[], Any] = DockerSandbox,
+    sandbox_factory: Optional[Callable[[], Any]] = None,
     provider_factory: Callable[..., Any] = get_provider,
     approval_prompt_fn: Optional[Callable[[str], str]] = None,
     interactive_override: Optional[bool] = None,
     approver_override: Optional[str] = None,
 ) -> int:
     """Run the end-to-end production-adapter supervised repair demonstration."""
+    settings = ForgeSettings(
+        llm_provider="ollama",
+        llm_model=model,
+        allow_cloud_fallback=False,
+        **({"docker_image": docker_image} if docker_image else {}),
+    )
     print("=" * 72)
     print("FORGE Genuine Supervised Repair Demonstration (Production Adapters)")
-    print(f"Diagnosis Mode: PROVIDED_FINDING | Local Ollama: {model} | Sandbox: Docker")
+    print(f"Diagnosis Mode: PROVIDED_FINDING | Local Ollama: {model} | Image: {settings.docker_image}")
     print("=" * 72)
 
-    settings = ForgeSettings(llm_provider="ollama", llm_model=model, allow_cloud_fallback=False)
     docker_check = docker_checker(settings.docker_image)
     if not docker_check.is_healthy:
         print(f"\n[BLOCKED] Docker sandbox unavailable: {docker_check.message}", file=sys.stderr)
@@ -235,7 +241,7 @@ def execute_real_repair_workflow(
             print(f"Remediation: {ollama_check.actionable_remediation}", file=sys.stderr)
         return 2
 
-    sandbox = sandbox_factory()
+    sandbox = sandbox_factory() if sandbox_factory is not None else DockerSandbox(docker_image=settings.docker_image)
     provider = provider_factory("ollama", model=model)
 
     with tempfile.TemporaryDirectory(prefix="forge_real_demo_") as tmp:
@@ -244,6 +250,24 @@ def execute_real_repair_workflow(
         discount_sha_before = hashlib.sha256((repo_path / "pricing" / "discount.py").read_bytes()).hexdigest()
         print(f"\n[1/9] Created Original Buggy Repository: {repo_path} (HEAD: {base_sha[:12]})")
 
+        # Preflight check: verify configured Docker image contains pytest when using real DockerSandbox
+        if isinstance(sandbox, DockerSandbox):
+            dep_req = SandboxRequest(
+                request_id=f"req_dep_{uuid.uuid4().hex[:8]}",
+                run_id="run_real_demo",
+                workspace_path=repo_path,
+                command=["python3", "-m", "pytest", "--version"],
+                network_policy=NetworkPolicy.DISABLED,
+            )
+            dep_res = sandbox.run(dep_req)
+            if dep_res.exit_code != 0:
+                print(
+                    f"[BLOCKED] Configured sandbox image '{settings.docker_image}' lacks pytest: "
+                    f"{(dep_res.stderr or dep_res.stdout).strip()}",
+                    file=sys.stderr,
+                )
+                return 2
+
         # 2. Reproduce defect inside Docker and classify output rigorously
         repro_req = SandboxRequest(
             request_id=f"req_repro_{uuid.uuid4().hex[:8]}",
@@ -251,6 +275,7 @@ def execute_real_repair_workflow(
             workspace_path=repo_path,
             command=["pytest", "-q"],
             network_policy=NetworkPolicy.DISABLED,
+            env_vars={"PYTHONPATH": "/workspace"},
         )
         repro_res = sandbox.run(repro_req)
         repro_class, repro_diag = classify_reproduction_result(repro_res)
@@ -415,8 +440,9 @@ def execute_real_repair_workflow(
 def main() -> int:
     parser = argparse.ArgumentParser(description="FORGE Genuine Production Supervised Repair Demo")
     parser.add_argument("--model", default="qwen2.5:3b", help="Local Ollama model name (default: qwen2.5:3b)")
+    parser.add_argument("--docker-image", default=None, help="Docker sandbox image override (e.g. forge-runner:py311)")
     args = parser.parse_args()
-    return execute_real_repair_workflow(model=args.model)
+    return execute_real_repair_workflow(model=args.model, docker_image=args.docker_image)
 
 
 if __name__ == "__main__":
