@@ -603,34 +603,280 @@ def test_provider_failures_without_cloud_fallback(tmp_path: Path):
 # Test 11: Original fixture immutability and historical audit preservation
 # =============================================================================
 
-def test_original_fixture_and_historical_audit_records_unchanged():
-    """11. Verifies test fixture and historical SQLite database remain untouched."""
-    fixture_path = Path("/private/tmp/forge_pilot_01")
-    if fixture_path.is_dir():
-        git_res = subprocess.run(
-            ["git", "-C", str(fixture_path), "rev-parse", "HEAD"],
+def test_original_fixture_and_historical_audit_records_unchanged(tmp_path: Path):
+    """11. Executes a controlled repair workflow and verifies target repo and historical SQLite records remain untouched."""
+    repo, finding, evidence = _setup_test_repo(tmp_path)
+    head_before = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    calc_sha_before = hashlib.sha256((repo / "calculator.py").read_bytes()).hexdigest()
+    test_sha_before = hashlib.sha256((repo / "tests" / "test_calculator.py").read_bytes()).hexdigest()
+
+    # Seed an isolated SQLite store with 5 pre-existing historical workflow records
+    from datetime import datetime, timezone
+    from forge.workflow.models import (
+        EngineeringWorkflow,
+        EngineeringWorkflowState,
+        IntakeSourceType,
+        IssueIntakePayload,
+        WorkflowIntakeSpec,
+    )
+
+    db_path = tmp_path / "isolated_audit.sqlite3"
+    store = ForgeStore(db_path=db_path)
+    now = datetime.now(timezone.utc)
+    baseline_records = {}
+    for idx in range(5):
+        intake = WorkflowIntakeSpec(
+            intake_id=f"intake_hist_{idx}",
+            source_type=IntakeSourceType.ISSUE_DESCRIPTION,
+            target_repo=str(repo),
+            base_commit_sha=head_before,
+            title=f"Historical workflow {idx}",
+            description="Historical fixture record",
+            affected_files=["calculator.py"],
+            issue_payload=IssueIntakePayload(
+                issue_id=f"ISSUE-{idx}",
+                issue_text="Historical fixture record",
+            ),
+        )
+        store.save_workflow_intake(intake)
+        wf = EngineeringWorkflow(
+            workflow_id=f"wf_hist_{idx}",
+            intake_id=intake.intake_id,
+            target_repo=str(repo),
+            base_commit_sha=head_before,
+            state=EngineeringWorkflowState.CREATED,
+            version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        store.save_engineering_workflow(wf)
+        baseline_records[wf.workflow_id] = (
+            wf.intake_id,
+            wf.target_repo,
+            wf.base_commit_sha,
+            wf.state,
+            wf.version,
+        )
+
+    # Execute an actual controlled repair workflow in an isolated disposable workspace
+    anchor = resolve_source_anchor(
+        repo_path=repo,
+        target_file="calculator.py",
+        base_commit_sha=head_before,
+        finding=finding,
+        evidence_records=evidence,
+    )
+    assert anchor.status == AnchorResolutionStatus.RESOLVED
+    valid_patch, diff_text, reasons, _ = construct_patch_from_edit_anchor(
+        anchor=anchor,
+        replacement_content="    if b == 0:\n        raise ZeroDivisionError('Cannot divide by zero')\n    return a / b",
+        repo_path=repo,
+    )
+    assert valid_patch is True, f"Expected valid patch, got: {reasons}"
+
+    scratch, cleanup = prepare_disposable_workspace(
+        target_repo=repo,
+        base_commit_sha=head_before,
+        scratch_parent=tmp_path,
+    )
+    try:
+        applied, apply_msg = apply_unified_diff_to_file(scratch / "calculator.py", diff_text)
+        assert applied is True, apply_msg
+        res_after = subprocess.run(
+            [sys.executable, "-m", "unittest", "tests/test_calculator.py"],
+            cwd=scratch,
             capture_output=True,
             text=True,
         )
-        if git_res.returncode == 0:
-            assert git_res.stdout.strip() == "0ba1653f3607e1dd1d73b4bc07e0b16273e6c777"
-            git_status = subprocess.run(
-                ["git", "-C", str(fixture_path), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
-            assert git_status == "", "Fixture worktree must remain clean"
+        assert res_after.returncode == 0, f"Repaired scratch test failed: {res_after.stderr}"
+    finally:
+        cleanup()
 
-            # Check hashes
-            calc_bytes = (fixture_path / "calculator.py").read_bytes()
-            assert hashlib.sha256(calc_bytes).hexdigest() == "aca03f0e6868184e939567a34927b5c76001dbf6bc4a1c4a1e6ada685fd58bf6"
+    # Confirm original fixture repo and pre-existing SQLite records remain completely intact
+    head_after = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head_after == head_before
+    git_status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert git_status == "", "Fixture worktree must remain clean"
+    assert hashlib.sha256((repo / "calculator.py").read_bytes()).hexdigest() == calc_sha_before
+    assert hashlib.sha256((repo / "tests" / "test_calculator.py").read_bytes()).hexdigest() == test_sha_before
 
-    # SQLite historical records (if database exists in environment)
-    settings = get_settings()
-    if settings.db_path.exists():
-        store = ForgeStore()
-        wfs = store.list_engineering_workflows()
-        assert len(wfs) >= 5, "Historical workflow records in SQLite must be preserved"
+    wfs = store.list_engineering_workflows()
+    assert len(wfs) == 5, "Historical workflow records in SQLite must be preserved"
+    for wf in wfs:
+        assert baseline_records[wf.workflow_id] == (
+            wf.intake_id,
+            wf.target_repo,
+            wf.base_commit_sha,
+            wf.state,
+            wf.version,
+        )
+
+
+def test_production_verifier_preserves_repo_historical_records_and_detects_stale_head(tmp_path: Path):
+    """11b. Exercises production RepairVerifier pipeline, full historical record equality, and stale-HEAD rejection."""
+    import json
+    from datetime import datetime, timezone
+    from forge.repair.contracts import RepairOutcome
+    from forge.repair.verifier import RepairVerifier
+    from forge.sandbox.contracts import ReproductionOutcome
+    from forge.sandbox.models import ExecutionStatus, SandboxResult
+    from forge.workflow.models import (
+        EngineeringWorkflow,
+        EngineeringWorkflowState,
+        IntakeSourceType,
+        IssueIntakePayload,
+        WorkflowIntakeSpec,
+    )
+
+    repo, finding, evidence = _setup_test_repo(tmp_path)
+    head_before = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    calc_sha_before = hashlib.sha256((repo / "calculator.py").read_bytes()).hexdigest()
+
+    db_path = tmp_path / "prod_path_audit.sqlite3"
+    store = ForgeStore(db_path=db_path)
+    store.create_run(str(repo), run_id=finding.run_id)
+    store.create_run(str(repo), run_id="run_repair_verification")
+    now = datetime.now(timezone.utc)
+    baseline_dumps = {}
+    for idx in range(5):
+        intake = WorkflowIntakeSpec(
+            intake_id=f"intake_prod_{idx}",
+            source_type=IntakeSourceType.ISSUE_DESCRIPTION,
+            target_repo=str(repo),
+            base_commit_sha=head_before,
+            title=f"Historical workflow {idx}",
+            description="Historical fixture record",
+            affected_files=["calculator.py"],
+            issue_payload=IssueIntakePayload(issue_id=f"ISSUE-P-{idx}", issue_text="Historical fixture"),
+        )
+        store.save_workflow_intake(intake)
+        wf = EngineeringWorkflow(
+            workflow_id=f"wf_prod_{idx}",
+            intake_id=intake.intake_id,
+            target_repo=str(repo),
+            base_commit_sha=head_before,
+            state=EngineeringWorkflowState.CREATED,
+            version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        store.save_engineering_workflow(wf)
+        baseline_dumps[wf.workflow_id] = wf.model_dump()
+
+    class ControlledVerifySandbox:
+        def check_health(self):
+            return True, "ok"
+
+        def run(self, request):
+            return SandboxResult(
+                request_id=request.request_id,
+                run_id=request.run_id,
+                status=ExecutionStatus.SUCCEEDED,
+                exit_code=0,
+                stdout="3 passed",
+                stderr="",
+                duration_ms=10.0,
+            )
+
+    anchor = resolve_source_anchor(
+        repo_path=repo,
+        target_file="calculator.py",
+        base_commit_sha=head_before,
+        finding=finding,
+        evidence_records=evidence,
+    )
+    valid_patch, diff_text, _, _ = construct_patch_from_edit_anchor(
+        anchor=anchor,
+        replacement_content="    if b == 0:\n        raise ZeroDivisionError('Cannot divide by zero')\n    return a / b",
+        repo_path=repo,
+    )
+    assert valid_patch is True
+
+    class ScriptedRepairProvider(LLMProvider):
+        def generate(self, request: LLMRequest) -> LLMResponse:
+            return LLMResponse(
+                content=json.dumps({
+                    "root_cause": "Missing zero check in divide",
+                    "proposed_change": "Raise ZeroDivisionError when b == 0",
+                    "target_file": "calculator.py",
+                    "expected_behavior": "ZeroDivisionError raised",
+                    "regression_risks": [],
+                    "verification_plan": "pytest",
+                    "confidence": 0.95,
+                    "uncertainty_notes": None,
+                    "unified_diff": diff_text,
+                }),
+                finish_reason="stop",
+                prompt_tokens=10,
+                completion_tokens=10,
+                total_tokens=20,
+            )
+
+        def get_provider_name(self) -> str:
+            return "fake"
+
+    planner = RepairPlanner(llm_provider=ScriptedRepairProvider(), model_name="fake-test")
+    plan = planner.plan_repair(
+        finding_id=finding.finding_id,
+        target_repo=repo,
+        base_commit_sha=head_before,
+        finding=finding,
+        evidence_records=evidence,
+    )
+    assert plan.status == RepairPlanStatus.VALIDATED
+
+    verifier = RepairVerifier(sandbox=ControlledVerifySandbox())
+    ver_res = verifier.verify_plan(
+        plan=plan,
+        target_repo=repo,
+        store=store,
+        verification_command=["pytest"],
+        pre_patch_outcome=ReproductionOutcome.REPRODUCED,
+        oracle_verified=True,
+    )
+    assert ver_res.outcome == RepairOutcome.REPAIR_VERIFIED
+    assert ver_res.patch_applied is True
+
+    # Full original repository & full historical record equality
+    assert hashlib.sha256((repo / "calculator.py").read_bytes()).hexdigest() == calc_sha_before
+    assert subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], check=True, capture_output=True, text=True).stdout.strip() == ""
+    for wf in store.list_engineering_workflows():
+        assert wf.model_dump() == baseline_dumps[wf.workflow_id]
+
+    # Advance HEAD in target repo and verify RepairVerifier rejects stale base_commit_sha
+    (repo / "README.md").write_text("# drifted\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "Drift commit"], check=True, capture_output=True)
+    stale_res = verifier.verify_plan(
+        plan=plan,
+        target_repo=repo,
+        store=store,
+        verification_command=["pytest"],
+        pre_patch_outcome=ReproductionOutcome.REPRODUCED,
+        oracle_verified=True,
+    )
+    assert stale_res.outcome == RepairOutcome.REPAIR_REJECTED
+    assert "stale base revision" in stale_res.diagnostic.lower()
 
 
 # =============================================================================

@@ -522,3 +522,90 @@ def test_cli_provider_mode_without_provider_flag_fails():
     res = runner.invoke(app, ["benchmark", "repair", "--mode", "provider"])
     assert res.exit_code == 1
     assert "Provider evaluation mode requires explicit provider selection" in res.output
+
+
+def test_repair_benchmark_distinguishes_simulated_vs_docker_sandbox():
+    """Verify default offline mode labels simulated_mock and --docker fails closed when unavailable."""
+    sim_runner = RepairBenchmarkRunner()
+    sim_res = sim_runner.run_suite(mode="offline", fixture_filter="REP01_syntax_error")
+    assert sim_res.verification_mode == "simulated_mock"
+    assert sim_res.sandbox_available is False
+    assert sim_res.case_results[0].verification_mode == "simulated_mock"
+
+    class UnavailableSandbox:
+        def check_health(self):
+            return False, "Docker daemon unreachable"
+
+    blocked_runner = RepairBenchmarkRunner(sandbox=UnavailableSandbox())
+    blocked_res = blocked_runner.run_suite(
+        mode="offline",
+        fixture_filter="REP01_syntax_error",
+        use_docker_sandbox=True,
+    )
+    assert blocked_res.verification_mode == "docker_sandbox"
+    assert blocked_res.sandbox_available is False
+    assert blocked_res.case_results[0].observed_outcome == RepairOutcome.SANDBOX_UNAVAILABLE
+    assert blocked_res.case_results[0].outcome_matched is False
+    assert "Blocked:" in blocked_res.case_results[0].diagnostic
+
+
+def test_docker_benchmark_uses_observed_reproduction_and_rejects_infra_errors():
+    """Verify docker_sandbox mode executes real pre-patch reproduction and never treats infra errors as defects."""
+    from forge.sandbox.models import ExecutionStatus, SandboxResult
+
+    class HealthyReproSandbox:
+        def __init__(self, repro_res: SandboxResult, post_res: SandboxResult):
+            self.repro_res = repro_res
+            self.post_res = post_res
+            self.calls = 0
+
+        def check_health(self):
+            return True, "ok"
+
+        def run(self, request):
+            self.calls += 1
+            return self.repro_res if self.calls == 1 else self.post_res
+
+    repro_fail = SandboxResult(
+        request_id="r1",
+        run_id="run_bench",
+        status=ExecutionStatus.FAILED,
+        exit_code=1,
+        stdout="FAILED test_syntax - SyntaxError",
+        stderr="",
+        duration_ms=10.0,
+    )
+    post_pass = SandboxResult(
+        request_id="r2",
+        run_id="run_bench",
+        status=ExecutionStatus.SUCCEEDED,
+        exit_code=0,
+        stdout="1 passed",
+        stderr="",
+        duration_ms=10.0,
+    )
+    ok_runner = RepairBenchmarkRunner(sandbox=HealthyReproSandbox(repro_fail, post_pass))
+    ok_res = ok_runner.run_suite(mode="offline", fixture_filter="REP01_syntax_error", use_docker_sandbox=True)
+    case = ok_res.case_results[0]
+    assert ok_res.sandbox_available is True
+    assert case.verification_mode == "docker_sandbox"
+    assert case.pre_patch_reproduction == "reproduced"
+    assert case.patch_applied is True
+    assert case.observed_outcome == RepairOutcome.REPAIR_VERIFIED
+
+    infra_err = SandboxResult(
+        request_id="r1",
+        run_id="run_bench",
+        status=ExecutionStatus.FAILED,
+        exit_code=127,
+        stdout="",
+        stderr="No module named pytest",
+        duration_ms=5.0,
+    )
+    infra_runner = RepairBenchmarkRunner(sandbox=HealthyReproSandbox(infra_err, post_pass))
+    infra_res = infra_runner.run_suite(mode="offline", fixture_filter="REP01_syntax_error", use_docker_sandbox=True)
+    infra_case = infra_res.case_results[0]
+    assert infra_case.observed_outcome == RepairOutcome.BROKEN_BUILD
+    assert infra_case.pre_patch_reproduction == "infrastructure_error"
+    assert infra_case.failure_classification == "reproduction_infrastructure_error"
+    assert infra_case.outcome_matched is False
