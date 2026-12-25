@@ -88,6 +88,9 @@ class RepairBenchmarkCaseResult(BaseModel):
     observed_outcome: RepairOutcome
     outcome_matched: bool
     verification_mode: str = "simulated_mock"
+    pre_patch_reproduction: Optional[str] = None
+    patch_applied: Optional[bool] = None
+    failure_classification: Optional[str] = None
     is_regression: bool = False
     is_false_fix: bool = False
     is_clean_pass: bool = False

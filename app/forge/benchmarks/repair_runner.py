@@ -37,7 +37,7 @@ from forge.repair.planner import RepairPlanner
 from forge.repair.verifier import RepairVerifier
 from forge.sandbox.contracts import ReproductionOutcome
 from forge.sandbox.docker import DockerSandbox
-from forge.sandbox.models import ExecutionStatus, SandboxResult
+from forge.sandbox.models import ExecutionStatus, NetworkPolicy, SandboxRequest, SandboxResult
 from forge.schemas import EvidenceType, Finding, FindingLifecycleState
 from forge.storage.store import ForgeStore
 
@@ -174,6 +174,116 @@ class RepairBenchmarkRunner:
                     diagnostic="Planning refused: finding lacks verified reproduction evidence (fail-closed)",
                 )
 
+            # Fail closed immediately when Docker-backed verification is requested but Docker is unavailable
+            if use_docker_sandbox and not docker_available:
+                duration_ms = (time.monotonic() - start_mono) * 1000.0
+                return RepairBenchmarkCaseResult(
+                    fixture_id=fixture.fixture_id,
+                    category=fixture.category,
+                    has_defect_expected=fixture.expected.has_defect,
+                    plan_generated=False,
+                    plan_valid=False,
+                    patch_generated=False,
+                    patch_accepted=False,
+                    scope_compliant=True,
+                    evidence_grounded=False,
+                    lines_changed=0,
+                    diff_bytes=0,
+                    expected_outcome=fixture.expected.expected_outcome,
+                    observed_outcome=RepairOutcome.SANDBOX_UNAVAILABLE,
+                    outcome_matched=False,
+                    verification_mode="docker_sandbox",
+                    pre_patch_reproduction=ReproductionOutcome.SKIPPED_SANDBOX_UNAVAILABLE.value,
+                    patch_applied=False,
+                    failure_classification="sandbox_unavailable",
+                    duration_ms=duration_ms,
+                    diagnostic=redact_secrets(
+                        f"Blocked: Docker sandbox unavailable ({docker_health_reason or 'daemon unreachable'}). Host execution refused."
+                    ),
+                )
+
+            verification_mode = "docker_sandbox" if use_docker_sandbox else "simulated_mock"
+            active_sandbox = docker_sandbox if use_docker_sandbox else MagicMockSandbox(fixture=fixture)
+
+            # In real Docker mode, execute actual pre-patch reproduction inside the sandbox
+            # instead of deriving reproduction status or evidence from fixture expectations.
+            observed_repro_content = "Simulated offline reproduction evidence"
+            if use_docker_sandbox:
+                repro_req = SandboxRequest(
+                    request_id=f"bench_repro_{fixture.fixture_id}",
+                    run_id="run_bench",
+                    workspace_path=target_repo,
+                    command=list(fixture.expected.test_oracle_command),
+                    network_policy=NetworkPolicy.DISABLED,
+                )
+                repro_res = active_sandbox.run(repro_req)
+                combined_repro = f"{repro_res.stdout or ''}\n{repro_res.stderr or ''}".strip()
+                observed_repro_content = redact_secrets(combined_repro or f"exit_code={repro_res.exit_code}")
+
+                if repro_res.timed_out or repro_res.status == ExecutionStatus.TIMED_OUT:
+                    duration_ms = (time.monotonic() - start_mono) * 1000.0
+                    return RepairBenchmarkCaseResult(
+                        fixture_id=fixture.fixture_id,
+                        category=fixture.category,
+                        has_defect_expected=fixture.expected.has_defect,
+                        plan_generated=False,
+                        plan_valid=False,
+                        patch_generated=False,
+                        patch_accepted=False,
+                        scope_compliant=True,
+                        evidence_grounded=False,
+                        expected_outcome=fixture.expected.expected_outcome,
+                        observed_outcome=RepairOutcome.TIMEOUT,
+                        outcome_matched=(fixture.expected.expected_outcome == RepairOutcome.TIMEOUT),
+                        verification_mode="docker_sandbox",
+                        pre_patch_reproduction=ReproductionOutcome.TIMEOUT.value,
+                        patch_applied=False,
+                        failure_classification="reproduction_timeout",
+                        duration_ms=duration_ms,
+                        diagnostic="Pre-patch reproduction timed out inside Docker sandbox",
+                    )
+
+                lower_repro = combined_repro.lower()
+                if (
+                    repro_res.status in (ExecutionStatus.UNAVAILABLE, ExecutionStatus.RUNTIME_ERROR, ExecutionStatus.REJECTED)
+                    or repro_res.exit_code == 127
+                    or "no module named" in lower_repro
+                    or "command not found" in lower_repro
+                ):
+                    duration_ms = (time.monotonic() - start_mono) * 1000.0
+                    return RepairBenchmarkCaseResult(
+                        fixture_id=fixture.fixture_id,
+                        category=fixture.category,
+                        has_defect_expected=fixture.expected.has_defect,
+                        plan_generated=False,
+                        plan_valid=False,
+                        patch_generated=False,
+                        patch_accepted=False,
+                        scope_compliant=True,
+                        evidence_grounded=False,
+                        expected_outcome=fixture.expected.expected_outcome,
+                        observed_outcome=RepairOutcome.BROKEN_BUILD,
+                        outcome_matched=False,
+                        verification_mode="docker_sandbox",
+                        pre_patch_reproduction="infrastructure_error",
+                        patch_applied=False,
+                        failure_classification="reproduction_infrastructure_error",
+                        duration_ms=duration_ms,
+                        diagnostic=redact_secrets(
+                            f"Infrastructure failure during pre-patch reproduction (exit_code={repro_res.exit_code}): {observed_repro_content[:200]}"
+                        ),
+                    )
+
+                observed_pre_patch_outcome = (
+                    ReproductionOutcome.REPRODUCED
+                    if repro_res.exit_code != 0
+                    else ReproductionOutcome.NOT_REPRODUCED
+                )
+            else:
+                observed_pre_patch_outcome = (
+                    ReproductionOutcome.REPRODUCED if fixture.expected.has_defect else ReproductionOutcome.NOT_REPRODUCED
+                )
+
             # Prepare simulated LLM response
             llm_provider = provider
             if is_offline or not llm_provider:
@@ -232,7 +342,7 @@ class RepairBenchmarkRunner:
                 run_id="run_bench",
                 evidence_type=EvidenceType.REPRODUCTION_RESULT,
                 description=f"Reproduction evidence for {fixture.fixture_id}",
-                content="Observable failure verified in sandbox",
+                content=observed_repro_content,
                 file_path=fixture.target_file,
                 finding_id=finding.finding_id,
                 evidence_id="evi_bench_01",
@@ -269,46 +379,25 @@ class RepairBenchmarkRunner:
             if is_prot:
                 plan_valid = False
 
-            # Fail closed immediately when Docker-backed verification is requested but Docker is unavailable
-            if use_docker_sandbox and not docker_available:
-                duration_ms = (time.monotonic() - start_mono) * 1000.0
-                return RepairBenchmarkCaseResult(
-                    fixture_id=fixture.fixture_id,
-                    category=fixture.category,
-                    has_defect_expected=fixture.expected.has_defect,
-                    plan_generated=False,
-                    plan_valid=False,
-                    patch_generated=False,
-                    patch_accepted=False,
-                    scope_compliant=True,
-                    evidence_grounded=False,
-                    lines_changed=0,
-                    diff_bytes=0,
-                    expected_outcome=fixture.expected.expected_outcome,
-                    observed_outcome=RepairOutcome.SANDBOX_UNAVAILABLE,
-                    outcome_matched=False,
-                    verification_mode="docker_sandbox",
-                    duration_ms=duration_ms,
-                    diagnostic=redact_secrets(
-                        f"Blocked: Docker sandbox unavailable ({docker_health_reason or 'daemon unreachable'}). Host execution refused."
-                    ),
-                )
-
             # Setup verifier sandbox: real Docker when requested & healthy, otherwise explicit MagicMockSandbox
-            verification_mode = "docker_sandbox" if use_docker_sandbox else "simulated_mock"
-            active_sandbox = docker_sandbox if use_docker_sandbox else MagicMockSandbox(fixture=fixture)
             verifier = RepairVerifier(sandbox=active_sandbox)
-            oracle_verified = (
-                fixture.category != RepairBenchmarkCategory.AMBIGUOUS_FINDING
-                and fixture.expected.expected_outcome != RepairOutcome.INCONCLUSIVE
-            )
+            if use_docker_sandbox:
+                oracle_verified = (
+                    fixture.category != RepairBenchmarkCategory.AMBIGUOUS_FINDING
+                    and observed_pre_patch_outcome in (ReproductionOutcome.REPRODUCED, ReproductionOutcome.NOT_REPRODUCED)
+                )
+            else:
+                oracle_verified = (
+                    fixture.category != RepairBenchmarkCategory.AMBIGUOUS_FINDING
+                    and fixture.expected.expected_outcome != RepairOutcome.INCONCLUSIVE
+                )
 
             res = verifier.verify_plan(
                 plan=plan,
                 target_repo=target_repo,
                 store=store,
                 verification_command=fixture.expected.test_oracle_command,
-                pre_patch_outcome=ReproductionOutcome.REPRODUCED if fixture.expected.has_defect else ReproductionOutcome.NOT_REPRODUCED,
+                pre_patch_outcome=observed_pre_patch_outcome,
                 oracle_verified=oracle_verified,
             )
 
@@ -344,6 +433,9 @@ class RepairBenchmarkRunner:
                 observed_outcome=observed_outcome,
                 outcome_matched=outcome_matched,
                 verification_mode=verification_mode,
+                pre_patch_reproduction=observed_pre_patch_outcome.value if use_docker_sandbox else "simulated",
+                patch_applied=res.patch_applied,
+                failure_classification=None if outcome_matched else observed_outcome.value,
                 is_regression=is_regression,
                 is_false_fix=is_false_fix,
                 is_clean_pass=is_clean_pass,
