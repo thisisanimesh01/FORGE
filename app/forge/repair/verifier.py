@@ -336,9 +336,20 @@ class RepairVerifier:
                 store=store,
             )
 
-        # Base SHA validation
+        # Base SHA validation against observed repository HEAD when target is a Git worktree
         try:
-            validate_base_sha(plan.base_commit_sha, plan.base_commit_sha)
+            observed_sha = plan.base_commit_sha
+            if (target_resolved / ".git").exists():
+                import subprocess as _subprocess
+                git_res = _subprocess.run(
+                    ["git", "-C", str(target_resolved), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                )
+                if git_res.returncode == 0 and git_res.stdout.strip():
+                    observed_sha = git_res.stdout.strip()
+            validate_base_sha(observed_sha, plan.base_commit_sha)
         except Exception as e:
             return self._build_result(
                 plan=plan,
