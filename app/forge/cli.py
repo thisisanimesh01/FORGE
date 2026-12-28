@@ -49,9 +49,89 @@ app.add_typer(release_app, name="release")
 app.add_typer(publish_app, name="publish")
 orchestrate_app = typer.Typer(help="Phase 13 End-to-end engineering orchestration commands.")
 app.add_typer(orchestrate_app, name="orchestrate")
+@app.command()
+def inspect_path(
+    path: str = typer.Argument(..., help="Local repository path to analyze"),
+    no_llm: bool = typer.Option(
+        False, "--no-llm", help="Run in offline static inspection mode only"
+    ),
+) -> None:
+    """Unified single-command CLI for repository intelligence."""
+    _run_unified_cli(path, no_llm=no_llm)
 
 
+def _run_unified_cli(path: str, no_llm: bool = False) -> None:
+    """Run the unified single-command CLI workflow for repository intelligence.
 
+    This function handles the `forge inspect-path <path>` command,
+    initiating a read-only repository intelligence workflow and producing
+    a structured RepositoryMap result.
+    """
+    from forge.config import get_settings
+    from forge.repository import (
+        acquire_repository,
+        cleanup_repository,
+        detect_repository,
+        build_symbol_index,
+        load_instruction_files,
+        RepositoryMap,
+        SecurityError,
+        AcquisitionError,
+        validate_target,
+    )
+    from forge.diagnostics import run_system_diagnostics
+
+    typer.echo(f"Validating and acquiring target: {path}")
+
+    # Validate the target path
+    try:
+        validation = validate_target(path, allow_local=True)
+    except Exception as e:
+        typer.secho(f"Target validation error: {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    if not validation.is_valid:
+        typer.secho(f"Target validation failed: {validation.error}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    # Handle local directory vs other types
+    if validation.target_type != "local_directory":
+        typer.secho(f"Unsupported target type: {validation.target_type}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    settings = get_settings()
+    typer.echo(f"Static repository inspection mode{' (LLM disabled)' if no_llm else ''}.")
+
+    try:
+        acquired = acquire_repository(path, allow_local=True)
+    except (SecurityError, AcquisitionError) as e:
+        typer.secho(f"Acquisition aborted: {e}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        typer.echo(f"Inspecting repository structure at: {acquired.workspace_path}")
+        intel = detect_repository(acquired.workspace_path)
+        symbols = build_symbol_index(acquired.workspace_path)
+        instructions = load_instruction_files(acquired.workspace_path)
+
+        repo_map = RepositoryMap(
+            target=path,
+            resolved_commit_sha=acquired.resolved_commit_sha,
+            target_branch=acquired.target_branch,
+            intelligence=intel,
+            symbol_index=symbols,
+            instructions=instructions,
+        )
+
+        typer.echo("")
+        typer.echo(repo_map.render_markdown_summary())
+        typer.echo("")
+        if no_llm:
+            typer.echo("[Audit Mode] Static inspection complete (LLM disabled).")
+        else:
+            typer.echo("[Audit Mode] Static inspection complete. Run 'forge inspect <target>' to launch LLM investigation.")
+    finally:
+        cleanup_repository(acquired)
 def _version_callback(value: bool) -> None:
     """Print FORGE version and exit when --version / -V is passed."""
     if value:
