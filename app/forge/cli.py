@@ -3,6 +3,8 @@
 import json
 import shutil
 import sys
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 import typer
@@ -14,6 +16,70 @@ app = typer.Typer(
     help="FORGE: Autonomous Software Engineering Intelligence (Supervised Engineering Beta)",
     no_args_is_help=True,
 )
+
+
+@dataclass
+class AnalysisWarning:
+    message: str
+    level: str = "info"
+
+
+@dataclass
+class AnalysisResult:
+    repository_identity: dict = field(default_factory=dict)
+    repository_map: Optional[Any] = None
+    available_architecture: bool = False
+    dependency_evidence: bool = False
+    test_infrastructure: bool = False
+    analysis_mode: str = "static"
+    files_discovered: int = 0
+    files_analyzed: int = 0
+    files_excluded: int = 0
+    files_skipped: int = 0
+    resource_limits: dict = field(default_factory=dict)
+    warnings: List[AnalysisWarning] = field(default_factory=list)
+    duration_seconds: float = 0.0
+    completed: bool = False
+    run_id: Optional[str] = None
+    model_provider: Optional[str] = None
+    model_invocation: Optional[Dict[str, Any]] = None
+
+    def to_markdown(self) -> str:
+        lines = [f"# Analysis Result: {self.run_id or 'unknown'}", f"**Mode**: {self.analysis_mode}"]
+        lines.append(f"**Completed**: {self.completed}")
+        lines.append(f"**Duration**: {self.duration_seconds:.2f}s")
+        if self.repository_map is not None:
+            lines.append(self.repository_map.render_markdown_summary())
+        for w in self.warnings:
+            lines.append(f"- {w.message}")
+        return "\n".join(lines)
+
+    def to_json(self) -> str:
+        import json as _json
+
+        rmap = self.repository_map.model_dump() if self.repository_map is not None else None
+        return _json.dumps(
+            {
+                "repository_identity": self.repository_identity,
+                "repository_map": rmap,
+                "available_architecture": self.available_architecture,
+                "dependency_evidence": self.dependency_evidence,
+                "test_infrastructure": self.test_infrastructure,
+                "analysis_mode": self.analysis_mode,
+                "files_discovered": self.files_discovered,
+                "files_analyzed": self.files_analyzed,
+                "files_excluded": self.files_excluded,
+                "files_skipped": self.files_skipped,
+                "resource_limits": self.resource_limits,
+                "warnings": [{"message": w.message, "level": w.level} for w in self.warnings],
+                "duration_seconds": self.duration_seconds,
+                "completed": self.completed,
+                "run_id": self.run_id,
+                "model_provider": self.model_provider,
+                "model_invocation": self.model_invocation,
+            },
+            indent=2,
+        )
 
 # Sub-command groups
 db_app = typer.Typer(help="Database management commands.")
@@ -49,7 +115,318 @@ app.add_typer(release_app, name="release")
 app.add_typer(publish_app, name="publish")
 orchestrate_app = typer.Typer(help="Phase 13 End-to-end engineering orchestration commands.")
 app.add_typer(orchestrate_app, name="orchestrate")
+@app.command()
+def inspect_path(
+    path: str = typer.Argument(..., help="Local repository path to analyze"),
+    no_llm: bool = typer.Option(
+        False, "--no-llm", help="Run in offline static inspection mode only"
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Output analysis result as JSON"
+    ),
+) -> None:
+    """Unified single-command CLI for repository intelligence.
 
+    Bare-path workflow: `forge <path>` is equivalent to `forge inspect-path <path>`.
+    """
+    result = _run_unified_cli(path, no_llm=no_llm)
+    if json_output:
+        typer.echo(result.to_json())
+    else:
+        typer.echo("")
+        typer.echo(result.to_markdown())
+        typer.echo("")
+
+
+def _survey_repository_files(
+    repo_root: Path,
+    max_file_size_bytes: int = 500_000,
+) -> Dict[str, int]:
+    """Classify repository files using traversal evidence.
+
+    Returns a dict with ``discovered``, ``analyzed``, ``excluded`` and
+    ``skipped`` counts derived from an actual filesystem traversal.
+    """
+    import os
+
+    from forge.repository.detector import EXCLUDED_DIRS
+    from forge.repository.protection import is_protected_name, is_protected_path
+    from forge.repository.validation import assert_contained_path
+
+    root = repo_root.resolve()
+    counts: Dict[str, int] = {"discovered": 0, "analyzed": 0, "excluded": 0, "skipped": 0}
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            file_path = Path(dirpath) / filename
+            counts["discovered"] += 1
+            try:
+                resolved = assert_contained_path(file_path, root)
+            except Exception:
+                counts["skipped"] += 1
+                continue
+            if is_protected_path(resolved, base_dir=root) or is_protected_name(filename):
+                counts["skipped"] += 1
+                continue
+            parent = resolved.parent
+            under_excluded = False
+            for part in parent.relative_to(root).parts:
+                if part in EXCLUDED_DIRS:
+                    under_excluded = True
+                    break
+            if under_excluded or is_protected_path(parent, base_dir=root):
+                counts["excluded"] += 1
+                continue
+            if filename.endswith(".py"):
+                try:
+                    if resolved.stat().st_size > max_file_size_bytes:
+                        counts["skipped"] += 1
+                        continue
+                except OSError:
+                    counts["skipped"] += 1
+                    continue
+                counts["analyzed"] += 1
+    return counts
+
+
+def _verify_provider_model_available(provider: Any, settings: Any) -> None:
+    """Verify the configured provider and model are actually usable."""
+    from forge.diagnostics import check_llm_provider
+    from forge.llm.openai import OpenAICompatibleProvider
+    from forge.llm.provider import LLMUnavailableError
+
+    provider_name = getattr(settings, "llm_provider", None) or "fake"
+    if isinstance(provider, OpenAICompatibleProvider) and provider_name == "ollama":
+        check = check_llm_provider(settings)
+        if not check.is_healthy:
+            raise LLMUnavailableError(
+                f"Configured Ollama model is unavailable: {check.message}"
+            )
+        return
+    if not provider.is_available():
+        raise LLMUnavailableError(
+            f"Provider '{type(provider).__name__}' is not available"
+        )
+
+
+def _provider_model_label(provider: Any) -> Optional[str]:
+    for attr in ("model_name", "model", "model_id"):
+        value = getattr(provider, attr, None)
+        if value:
+            return str(value)
+    return None
+
+
+def _invoke_model_for_repo(
+    provider: Any,
+    repo_map: "RepositoryMap",
+    target: str,
+) -> Dict[str, Any]:
+    """Invoke the configured provider once with the repository context."""
+    from forge.repository.architecture import build_context_prompt
+    from forge.llm.models import ChatMessage, LLMRequest, MessageRole
+
+    context = build_context_prompt(repo_map, max_char_budget=8000)
+    request = LLMRequest(
+        messages=[
+            ChatMessage(
+                role=MessageRole.USER,
+                content=(
+                    "You are the FORGE repository intelligence engine. "
+                    f"Analyze the repository context below for structure and dependencies. Target: {target}"
+                ),
+            ),
+            ChatMessage(role=MessageRole.USER, content=context),
+        ],
+        tools=[],
+        temperature=0.0,
+        max_tokens=2048,
+    )
+    start = time.time()
+    response = provider.generate(request)
+    duration = time.time() - start
+    content = getattr(response, "content", None)
+    return {
+        "provider": type(provider).__name__,
+        "model": _provider_model_label(provider),
+        "invoked": True,
+        "success": True,
+        "finish_reason": getattr(response, "finish_reason", None),
+        "response_chars": len((content or "").strip()) if content else 0,
+        "duration_seconds": duration,
+    }
+
+
+def _run_unified_cli(path: str, no_llm: bool = False) -> AnalysisResult:
+    """Run the unified single-command CLI workflow for repository intelligence.
+
+    This function handles the `forge inspect-path <path>` command,
+    initiating a read-only repository intelligence workflow and producing
+    a structured AnalysisResult.
+
+    Supports two modes:
+    - Static-only mode (--no-llm): pure AST/index analysis
+    - Model-backed mode: a single genuine provider invocation with the
+      repository context (only when the provider and model are available)
+    """
+    from forge.config import get_settings
+    from forge.repository import (
+        acquire_repository,
+        cleanup_repository,
+        detect_repository,
+        get_incremental_index,
+        load_instruction_files,
+        RepositoryMap,
+        SecurityError,
+        AcquisitionError,
+        validate_target,
+    )
+    from forge.llm.factory import get_provider, LLMUnavailableError
+
+    start_time = time.time()
+    warnings: List[AnalysisWarning] = []
+
+    # Validate the target path
+    try:
+        validation = validate_target(path, allow_local=True)
+    except Exception as exc:
+        typer.secho(
+            f"Invalid target '{redact_secrets(path)}': {redact_secrets(str(exc))}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+
+    if not validation.is_valid:
+        typer.secho(
+            f"Invalid target: '{redact_secrets(path)}' (path does not exist or is not a local directory)",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+
+    if validation.target_type != "local_directory":
+        typer.secho(
+            f"Invalid target: '{redact_secrets(path)}' (only local directories are supported)",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+
+    settings = get_settings()
+    provider = None
+
+    # If not no-llm, resolve and verify the configured provider and model.
+    # --no-llm must never contact the model provider.
+    if not no_llm:
+        provider_name = settings.llm_provider or "fake"
+        model_name = settings.llm_model or None
+        try:
+            provider = get_provider(provider_name=provider_name, model=model_name)
+            _verify_provider_model_available(provider, settings)
+        except LLMUnavailableError as exc:
+            typer.secho(
+                f"LLM model unavailable: {redact_secrets(str(exc))}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(code=1) from None
+
+    try:
+        acquired = acquire_repository(path, allow_local=True)
+    except (SecurityError, AcquisitionError) as e:
+        typer.secho(
+            f"Target acquisition failed for '{redact_secrets(path)}': {redact_secrets(str(e))}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1) from e
+
+    try:
+        intel = detect_repository(acquired.workspace_path)
+        survey = _survey_repository_files(acquired.workspace_path)
+        files_discovered = survey["discovered"]
+        files_analyzed = survey["analyzed"]
+        files_excluded = survey["excluded"]
+        files_skipped = survey["skipped"]
+
+        index = get_incremental_index(acquired.workspace_path)
+        symbols, _call_graph, _module_graph, _summary = index.build()
+        instructions = load_instruction_files(acquired.workspace_path)
+
+        repo_map = RepositoryMap(
+            target=path,
+            resolved_commit_sha=acquired.resolved_commit_sha,
+            target_branch=acquired.target_branch,
+            intelligence=intel,
+            symbol_index=symbols,
+            instructions=instructions,
+        )
+
+        available_architecture = bool(
+            intel.is_python
+            or intel.detected_frameworks
+            or intel.entrypoints
+            or intel.configuration_files
+            or intel.package_directories
+        )
+        dependency_evidence = bool(intel.configuration_files)
+        test_infrastructure = bool(getattr(intel, "test_directories", []))
+
+        analysis_mode = "static-only" if no_llm else "model-backed"
+        model_invocation: Optional[Dict[str, Any]] = None
+
+        if not no_llm and provider is not None:
+            try:
+                model_invocation = _invoke_model_for_repo(provider, repo_map, path)
+            except Exception as exc:
+                message = redact_secrets(str(exc)) or type(exc).__name__
+                typer.secho(
+                    f"Model-backed analysis failed: {message}",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
+                raise typer.Exit(code=1) from None
+
+        result = AnalysisResult(
+            repository_identity={
+                "target": path,
+                "resolved_commit_sha": acquired.resolved_commit_sha,
+                "target_branch": acquired.target_branch,
+            },
+            repository_map=repo_map,
+            available_architecture=available_architecture,
+            dependency_evidence=dependency_evidence,
+            test_infrastructure=test_infrastructure,
+            analysis_mode=analysis_mode,
+            files_discovered=files_discovered,
+            files_analyzed=files_analyzed,
+            files_excluded=files_excluded,
+            files_skipped=files_skipped,
+            warnings=warnings,
+            duration_seconds=time.time() - start_time,
+            completed=True,
+            run_id=f"run_{int(start_time)}",
+            model_provider=_provider_model_label(provider) if provider is not None else None,
+            model_invocation=model_invocation,
+        )
+
+        if no_llm:
+            result.warnings.append(
+                AnalysisWarning(message="Static-only mode: LLM disabled per --no-llm flag")
+            )
+        elif model_invocation is not None and model_invocation.get("success"):
+            result.warnings.append(
+                AnalysisWarning(
+                    message=(
+                        f"Model-backed analysis: provider invocation succeeded (model: {model_invocation.get('model') or 'unknown'})"
+                    )
+                )
+            )
+
+    finally:
+        cleanup_repository(acquired)
+
+    return result
 
 
 def _version_callback(value: bool) -> None:
@@ -4862,8 +5239,33 @@ def orchestrate_report(
     typer.echo(f"Retrieving engineering report for workflow: {workflow_id}")
 
 
+def _known_cli_command_names() -> set:
+    """Return the set of registered top-level CLI command/group names."""
+    try:
+        from typer.main import get_command
+
+        command = get_command(app)
+        return set(command.commands.keys())
+    except Exception:
+        return set()
+
+
 def main() -> None:
-    """CLI entry point."""
+    """FORGE supervised engineering CLI entry point.
+
+    Handles the bare-path workflow: `forge <path>` dispatches to
+    `forge inspect-path <path>`.
+    """
+    # Bare-path workflow: forge <path> → inspect-path <path>
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        if sys.argv[1] not in _known_cli_command_names():
+            # Dispatch to inspect-path with the provided path
+            sys.argv[1:] = ["inspect-path"] + sys.argv[1:]
+            # Re-invoke the app
+            from forge.cli import app as _app
+            _app()
+            return
+
     app()
 
 

@@ -4,6 +4,8 @@ Guarantees that no circular import cycles exist between forge.cli, forge.diagnos
 forge.storage, forge.analysis, and forge.investigation.
 """
 
+import json
+import shutil
 import os
 import subprocess
 import sys
@@ -295,3 +297,152 @@ def test_cli_version_flags_and_doctor_mock_label(monkeypatch):
     doc_res = runner.invoke(app, ["doctor"])
     assert doc_res.exit_code == 0
     assert "[READY - OFFLINE MOCK]" in doc_res.output
+
+# ---------------------------------------------------------------------------
+# Bare-Path & CLI Contract Tests
+# ---------------------------------------------------------------------------
+
+def _resolve_forge_command() -> List[str]:
+    """Resolve the actual installed console entry point when available."""
+    which = shutil.which("forge")
+    if which:
+        return [which]
+    venv_forge = ROOT_DIR / ".venv" / "bin" / "forge"
+    if venv_forge.exists():
+        return [str(venv_forge)]
+    return [sys.executable, "-m", "forge.cli"]
+
+
+def _run_forge(*args: str) -> subprocess.CompletedProcess:
+    """Run forge CLI entrypoint in a fresh subprocess with PYTHONPATH=app.
+
+    Paths are passed as single subprocess arguments (no shell quoting).
+    Deterministic offline provider configuration is set explicitly.
+    """
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT_DIR / "app")
+    env["FORGE_LLM_PROVIDER"] = "fake"
+    env["FORGE_LLM_MODEL"] = ""
+    cmd = _resolve_forge_command()
+    return subprocess.run(
+        cmd + list(args),
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT_DIR),
+        env=env,
+    )
+
+
+def _make_minimal_repo(target_dir: Path, repo_name: str = "forge repo") -> Path:
+    """Create a self-contained minimal Python repository under target_dir."""
+    repo = target_dir / repo_name
+    package = repo / "pkg"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(
+        '"""Minimal package."""\n\n\ndef add(a: int, b: int) -> int:\n    return a + b\n',
+        encoding="utf-8",
+    )
+    (repo / "pyproject.toml").write_text(
+        "[project]\nname = 'minimal'\nversion = '0.1.0'\n",
+        encoding="utf-8",
+    )
+    return repo
+
+
+def test_bare_path_basic(tmp_path):
+    """Bare-path workflow: forge <path> dispatches to inspect-path <path>."""
+    repo = _make_minimal_repo(tmp_path)
+    proc = _run_forge(str(repo))
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "Analysis Result" in proc.stdout
+    assert "static-only" not in proc.stdout.lower()
+
+
+def test_bare_path_with_spaces(tmp_path):
+    """Bare-path with spaces in path: forge "<path with spaces>"."""
+    repo = _make_minimal_repo(tmp_path, repo_name="my repo")
+    assert " " in str(repo)
+    proc = _run_forge(str(repo))
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "Analysis Result" in proc.stdout
+
+
+def test_bare_path_no_llm(tmp_path):
+    """Bare-path with --no-llm: static-only mode."""
+    repo = _make_minimal_repo(tmp_path)
+    proc = _run_forge(str(repo), "--no-llm")
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "**Mode**: static-only" in proc.stdout
+
+
+def test_bare_path_json(tmp_path):
+    """Bare-path with --json: valid JSON output with expected schema."""
+    repo = _make_minimal_repo(tmp_path)
+    proc = _run_forge(str(repo), "--json")
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    data = json.loads(proc.stdout)
+    assert "repository_identity" in data
+    assert "repository_map" in data
+    assert "files_discovered" in data
+    assert "files_analyzed" in data
+    assert "files_excluded" in data
+    assert "files_skipped" in data
+    assert "available_architecture" in data
+    assert "dependency_evidence" in data
+    assert "analysis_mode" in data
+    assert "completed" in data
+    assert data["completed"] is True
+    assert data["analysis_mode"] == "model-backed"
+    assert data["model_invocation"] is not None
+    assert data["model_invocation"]["invoked"] is True
+    assert data["model_invocation"]["success"] is True
+
+
+def test_inspect_path_no_llm(tmp_path):
+    """forge inspect-path with --no-llm flag."""
+    repo = _make_minimal_repo(tmp_path)
+    proc = _run_forge("inspect-path", str(repo), "--no-llm")
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "**Mode**: static-only" in proc.stdout
+
+
+def test_inspect_path_json(tmp_path):
+    """forge inspect-path with --json flag."""
+    repo = _make_minimal_repo(tmp_path)
+    proc = _run_forge("inspect-path", str(repo), "--json")
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    data = json.loads(proc.stdout)
+    assert "repository_identity" in data
+    assert "repository_map" in data
+    assert data["completed"] is True
+
+
+def test_version_flag():
+    """'forge --version' and 'forge -V' succeed."""
+    proc = _run_forge("--version")
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "FORGE version:" in proc.stdout
+
+    proc = _run_forge("-V")
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "FORGE version:" in proc.stdout
+
+
+def test_help_flag():
+    """'forge --help' succeeds."""
+    proc = _run_forge("--help")
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "FORGE:" in proc.stdout
+
+
+def test_invalid_path():
+    """Invalid path gives appropriate error."""
+    proc = _run_forge("/nonexistent/path/that/does/not/exist")
+    assert proc.returncode != 0
+    assert "Invalid target" in (proc.stderr + proc.stdout)
+
+
+def test_unknown_command():
+    """Unknown command gives appropriate error."""
+    proc = _run_forge("nonexistent_command")
+    assert proc.returncode != 0
