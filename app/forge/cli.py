@@ -50,6 +50,7 @@ class AnalysisResult:
     rejected_findings: List[Dict[str, Any]] = field(default_factory=list)
     selected_finding: Optional[Dict[str, Any]] = None
     selection_index: Optional[int] = None
+    p15_results: Optional[Dict[str, Any]] = None
 
     def to_markdown(self) -> str:
         lines = [f"# Analysis Result: {self.run_id or 'unknown'}", f"**Mode**: {self.analysis_mode}"]
@@ -111,6 +112,7 @@ class AnalysisResult:
                 "rejected_findings": self.rejected_findings,
                 "selected_finding": self.selected_finding,
                 "selection_index": self.selection_index,
+                "p15_results": self.p15_results,
             },
             indent=2,
         )
@@ -595,10 +597,11 @@ def _run_unified_cli(
             validated.append(candidate)
 
         # 4. Deduplication and prioritization.
+        # Rejected findings are never selectable.
         deduped = dedupe_candidates(validated)
         ordered = prioritize_findings(
             [c for c in deduped if c.classification != "rejected"]
-        ) + [c for c in deduped if c.classification == "rejected"]
+        )
 
         # 5. Numbered finding display entries.
         display_entries: List[Dict[str, Any]] = []
@@ -621,6 +624,7 @@ def _run_unified_cli(
         # 6. Operator selection (interactive only; JSON output never prompts).
         selection_index: Optional[int] = None
         selected_finding: Optional[Dict[str, Any]] = None
+        store: Optional[Any] = None
         if not json_output:
             selection_index = select_finding_interactively(display_entries, input_stream=sys.stdin)
         if selection_index is not None and selection_index < len(ordered):
@@ -632,12 +636,10 @@ def _run_unified_cli(
                 persisted = persist_selected_finding(
                     store,
                     chosen,
+                    repo_path=path,
                     repo_revision=acquired.resolved_commit_sha,
+                    workspace_path=acquired.workspace_path,
                 )
-                try:
-                    store.finish_run(persisted["run_id"], status="completed")
-                except Exception:
-                    pass
                 selected_finding = persisted
             except Exception as exc:
                 message = redact_secrets(str(exc)) or type(exc).__name__
@@ -646,6 +648,59 @@ def _run_unified_cli(
                     fg=typer.colors.RED,
                     err=True,
                 )
+
+        # 6b. P15-M1 reproduction planning, sandbox execution and
+        # root-cause analysis after a valid selection handoff.
+        p15_results: Optional[Dict[str, Any]] = None
+        if selected_finding is not None and store is not None and acquired is not None:
+            try:
+                from forge.workflow.p15_reproduction import P15ReproductionService
+
+                service = P15ReproductionService(store=store, workspace_root=acquired.workspace_path)
+                handoff = service.load_handoff(selected_finding["run_id"])
+                service.verify_handoff(handoff, repo_root=acquired.workspace_path)
+                plans = service.build_plans(handoff)
+                executions = [service.execute_plan(p, acquired.workspace_path) for p in plans]
+                report = None
+                reproduced = [e for e in executions if e.status == "REPRODUCED"]
+                if reproduced:
+                    report = service.analyze_root_cause(
+                        handoff,
+                        plans[0] if plans else None,
+                        reproduced[0],
+                        repo_root=acquired.workspace_path,
+                    )
+                    service.persist_root_cause(handoff, report)
+                p15_results = {
+                    "handoff": handoff.model_dump(mode="json"),
+                    "plans": [
+                        {
+                            "plan_id": p.plan.plan_id,
+                            "strategy": p.strategy,
+                            "executable": p.executable,
+                            "violations": list(p.validation.violations) if p.validation is not None else [],
+                        }
+                        for p in plans
+                    ],
+                    "executions": [
+                        {
+                            "plan_id": e.plan_id,
+                            "status": e.status,
+                            "classification_outcome": e.classification_outcome,
+                            "reason": e.reason,
+                        }
+                        for e in executions
+                    ],
+                    "root_cause": report.model_dump(mode="json") if report is not None else None,
+                }
+            except Exception as exc:
+                message = redact_secrets(str(exc)) or type(exc).__name__
+                typer.secho(
+                    f"P15-M1 reproduction pipeline failed: {message}",
+                    fg=typer.colors.YELLOW,
+                    err=True,
+                )
+                p15_results = {"error": message}
 
         resource_limits: Dict[str, Any] = {
             "max_steps": settings.max_steps,
@@ -683,6 +738,7 @@ def _run_unified_cli(
             rejected_findings=rejected_findings,
             selected_finding=selected_finding,
             selection_index=selection_index,
+            p15_results=p15_results,
         )
 
         if no_llm:
@@ -5577,6 +5633,77 @@ def orchestrate_report(
 ) -> None:
     """Display final engineering report for a workflow."""
     typer.echo(f"Retrieving engineering report for workflow: {workflow_id}")
+
+
+@app.command(name="p15-resume")
+def p15_resume(
+    run_id: str = typer.Argument(..., help="Run ID of a persisted selection handoff"),
+    workspace: Optional[str] = typer.Option(None, "--workspace", help="Repository workspace path"),
+    format: str = typer.Option("json", "--format", "-f"),
+) -> None:
+    """Resume a persisted P15-M1 selection handoff, reproduction plans and report."""
+    import json as _json
+
+    from forge.config import get_settings
+    from forge.storage.store import ForgeStore
+    from forge.workflow.p14_selection import load_selection_handoff, verify_selection_handoff
+    from forge.workflow.p15_reproduction import P15ReproductionService
+
+    try:
+        store = ForgeStore(db_path=Path(get_settings().db_path))
+        handoff = load_selection_handoff(store, run_id)
+        repo_root = Path(workspace) if workspace is not None else None
+        verify_selection_handoff(store, handoff, repo_root=repo_root)
+        service = P15ReproductionService(store=store, workspace_root=repo_root)
+        plans = service.build_plans(handoff) if repo_root is not None else []
+        executions = []
+        if repo_root is not None:
+            executions = [service.execute_plan(p, repo_root) for p in plans]
+        report = None
+        reproduced = [e for e in executions if e.status == "REPRODUCED"]
+        if reproduced:
+            report = service.analyze_root_cause(
+                handoff,
+                plans[0] if plans else None,
+                reproduced[0],
+                repo_root=repo_root,
+            )
+            service.persist_root_cause(handoff, report)
+        data: Dict[str, Any] = {
+            "run_id": run_id,
+            "handoff": handoff.model_dump(mode="json"),
+            "plans": [
+                {
+                    "plan_id": p.plan.plan_id,
+                    "strategy": p.strategy,
+                    "executable": p.executable,
+                    "violations": list(p.validation.violations) if p.validation is not None else [],
+                }
+                for p in plans
+            ],
+            "executions": [
+                {
+                    "plan_id": e.plan_id,
+                    "status": e.status,
+                    "classification_outcome": e.classification_outcome,
+                    "reason": e.reason,
+                }
+                for e in executions
+            ],
+            "root_cause": report.model_dump(mode="json") if report is not None else None,
+        }
+        if format == "json":
+            typer.echo(_json.dumps(data, indent=2))
+        else:
+            typer.echo(f"P15 resume for run {run_id}")
+            for p in data["plans"]:
+                typer.echo(f"- plan {p['plan_id']} strategy={p['strategy']} executable={p['executable']}")
+            for e in data["executions"]:
+                typer.echo(f"- execution {e['plan_id']} status={e['status']}")
+    except Exception as exc:
+        message = redact_secrets(str(exc)) or type(exc).__name__
+        typer.secho(f"P15 resume failed: {message}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
 
 
 def _known_cli_command_names() -> set:
