@@ -172,6 +172,7 @@ class P15RegressionTestArtifact(BaseModel):
     test_file: str
     test_names: List[str] = Field(default_factory=list)
     test_code: str
+    test_digest: str = ""
     provenance: str = "deterministic"
     validation_errors: List[str] = Field(default_factory=list)
     is_valid: bool = True
@@ -196,6 +197,7 @@ class P15BeforeAfterVerification(BaseModel):
 
     original_snapshot_digest: str
     candidate_patch_digest: str
+    regression_test_digest: str = ""
     test_identifiers: List[str] = Field(default_factory=list)
     baseline_failure_evidence: Optional[P15CheckOutcomeRecord] = None
     patched_passing_evidence: Optional[P15CheckOutcomeRecord] = None
@@ -291,7 +293,7 @@ def _validate_regression_test_code(
     if not test_names:
         errors.append("Generated regression test defines no test_* functions.")
 
-    # Check that test references at least one affected module or py_compile
+    # Check that test references at least one affected module and exercises behaviour
     if affected_files:
         referenced = False
         for af in affected_files:
@@ -303,6 +305,13 @@ def _validate_regression_test_code(
             referenced = True
         if not referenced:
             errors.append("Generated regression test does not reference the affected module.")
+        if not is_syntax_defect:
+            # Reject generic module-import-only tests that never call a symbol
+            has_call = any(isinstance(n, ast.Call) for n in ast.walk(tree))
+            if not has_call:
+                errors.append(
+                    "Runtime regression test must invoke target behaviour rather than only importing the module."
+                )
 
     return len(errors) == 0, test_names, errors
 
@@ -795,6 +804,9 @@ class P15RepairService:
         )
         slug = re.sub(r"[^a-zA-Z0-9_]+", "_", Path(primary_file).stem).strip("_") or "target"
         test_file = f"tests/test_p15_regression_{slug}.py"
+        if (repo_root / test_file).exists():
+            suffix = hashlib.sha256(f"{handoff.finding_id}:{primary_file}".encode("utf-8")).hexdigest()[:8]
+            test_file = f"tests/test_p15_regression_{slug}_{suffix}.py"
 
         if custom_test_code is not None:
             test_code = custom_test_code
@@ -823,10 +835,12 @@ class P15RepairService:
         if not is_valid:
             raise ValueError(f"Generated regression test rejected: {'; '.join(errors)}")
 
+        test_digest = hashlib.sha256(test_code.encode("utf-8")).hexdigest()
         return P15RegressionTestArtifact(
             test_file=test_file,
             test_names=test_names,
             test_code=test_code,
+            test_digest=test_digest,
             provenance=provenance,
             validation_errors=[],
             is_valid=True,
@@ -866,11 +880,9 @@ class P15RepairService:
                         return f"{header}\n\n\n{renamed}\n"
                 except (OSError, SyntaxError):
                     pass
-        module_name = Path(primary_file).stem
-        return (
-            f"import {module_name}\n\n\n"
-            f"def test_p15_regression_{slug}_module_loads():\n"
-            f"    assert {module_name} is not None\n"
+        raise ValueError(
+            f"Cannot synthesize behavioural regression test for {primary_file}: "
+            "no reproducing test assertion found."
         )
 
     # ------------------------------------------------------------------
@@ -1007,6 +1019,11 @@ class P15RepairService:
             _set_directory_writable(baseline_temp)
 
             for target_dir in (baseline_temp, ws_path):
+                if (repo_root / regression_test.test_file).exists():
+                    raise ValueError(
+                        f"Generated regression test path '{regression_test.test_file}' "
+                        "would collide with an existing repository test file."
+                    )
                 reg_path = assert_contained_path(target_dir / regression_test.test_file, target_dir)
                 reg_path.parent.mkdir(parents=True, exist_ok=True)
                 reg_path.write_text(regression_test.test_code, encoding="utf-8")
@@ -1052,11 +1069,18 @@ class P15RepairService:
                     "patched": r_chk.outcome.value,
                 }
 
+            is_syntax_defect = (
+                plan_result.plan.command is not None
+                and "py_compile" in plan_result.plan.command.args
+            )
             status, failure_reason = self._evaluate_before_after(
                 base_reg_chk=base_reg_chk,
                 rep_reg_chk=rep_reg_chk,
                 reg_class=reg_class,
                 rep_results=rep_results,
+                checks=checks,
+                is_syntax_defect=is_syntax_defect,
+                affected_files=handoff.affected_files,
             )
 
             repo_intact = (
@@ -1074,9 +1098,13 @@ class P15RepairService:
                 f"{rep_reg_chk.raw_output_snippet or ''}"
             )
 
+            reg_digest = regression_test.test_digest or hashlib.sha256(
+                regression_test.test_code.encode("utf-8")
+            ).hexdigest()
             before_after = P15BeforeAfterVerification(
                 original_snapshot_digest=workspace.baseline_tree_digest,
                 candidate_patch_digest=candidate_patch.patch_digest,
+                regression_test_digest=reg_digest,
                 test_identifiers=[c.check_id for c in checks],
                 baseline_failure_evidence=self._to_check_record(checks[0], base_reg_chk),
                 patched_passing_evidence=self._to_check_record(checks[0], rep_reg_chk),
@@ -1183,9 +1211,24 @@ class P15RepairService:
         rep_reg_chk: CheckExecutionResult,
         reg_class: RegressionClassification,
         rep_results: List[CheckExecutionResult],
+        checks: Optional[List[SelectedCheck]] = None,
+        is_syntax_defect: bool = False,
+        affected_files: Optional[List[str]] = None,
     ) -> Tuple[str, Optional[str]]:
         if base_reg_chk.outcome in {CheckOutcome.TIMEOUT, CheckOutcome.CRASH}:
             return "INCONCLUSIVE", f"Baseline regression check inconclusive ({base_reg_chk.outcome.value})."
+        base_snippet = base_reg_chk.raw_output_snippet or ""
+        if "ModuleNotFoundError" in base_snippet or "No module named" in base_snippet:
+            return "REJECTED", "Baseline failed due to missing testing dependencies, not the target defect."
+        if base_reg_chk.outcome == CheckOutcome.COLLECTION_ERROR:
+            if not is_syntax_defect:
+                return "REJECTED", "Baseline failed with collection_error on a runtime defect."
+            affected_matched = any(
+                Path(af).name in base_snippet or "SyntaxError" in base_snippet
+                for af in (affected_files or [])
+            )
+            if base_snippet and not affected_matched:
+                return "REJECTED", "Baseline collection_error does not match the selected syntax defect."
         if base_reg_chk.outcome in {
             CheckOutcome.PASSED,
             CheckOutcome.SKIPPED,
@@ -1193,8 +1236,16 @@ class P15RepairService:
             CheckOutcome.XPASSED,
         }:
             return "REJECTED", f"Regression test did not fail on defective baseline ({base_reg_chk.outcome.value})."
-        if rep_reg_chk.outcome != CheckOutcome.PASSED:
+        rep_snippet = (rep_reg_chk.raw_output_snippet or "").lower()
+        if (
+            rep_reg_chk.outcome != CheckOutcome.PASSED
+            or (rep_reg_chk.tests_passed == 0 and (rep_reg_chk.tests_skipped > 0 or "skipped" in rep_snippet))
+        ):
             return "REJECTED", f"Candidate patch failed regression test on patched snapshot ({rep_reg_chk.outcome.value})."
+        if checks:
+            for chk, res in zip(checks, rep_results):
+                if chk.is_required and res.outcome != CheckOutcome.PASSED:
+                    return "REJECTED", f"Required verification check '{chk.check_id}' did not pass ({res.outcome.value})."
         if reg_class == RegressionClassification.REGRESSION_DETECTED:
             return "REJECTED", "Candidate patch introduced a regression in existing tests."
         if reg_class in {RegressionClassification.INCONCLUSIVE, RegressionClassification.ENVIRONMENT_MISMATCH}:
@@ -1324,4 +1375,10 @@ class P15RepairService:
             actual_digest = compute_patch_digest(dossier.candidate_patch.unified_diff)
             if actual_digest != dossier.patch_digest or actual_digest != dossier.candidate_patch.patch_digest:
                 raise ValueError("Persisted candidate patch digest integrity check failed.")
+        if dossier.regression_test_artifacts is not None and dossier.regression_test_artifacts.test_digest:
+            actual_test_digest = hashlib.sha256(
+                dossier.regression_test_artifacts.test_code.encode("utf-8")
+            ).hexdigest()
+            if actual_test_digest != dossier.regression_test_artifacts.test_digest:
+                raise ValueError("Persisted regression test digest integrity check failed.")
         return dossier
