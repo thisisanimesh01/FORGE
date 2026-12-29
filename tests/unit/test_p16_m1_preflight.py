@@ -117,7 +117,7 @@ def test_auth_states_and_credential_redaction(monkeypatch: pytest.MonkeyPatch) -
     st_none = no_auth.inspect_auth()
     assert st_none.authenticated is False
 
-    secret = "ghp_super_secret_token_98765432109876543210"
+    secret = "ghp_test_super_secret_token_98765432109876543210"
     bad_auth = _mock_inspector({"/user": (401, {"message": f"Bad credentials for {secret}"}, {})}, token=secret)
     st_bad = bad_auth.inspect_auth()
     assert st_bad.authenticated is False
@@ -135,7 +135,7 @@ def test_auth_states_and_credential_redaction(monkeypatch: pytest.MonkeyPatch) -
     assert st_good.rate_limit_remaining == 4999
 
     # Untrusted API host must be rejected
-    with pytest.raises(ValueError, match="untrusted host"):
+    with pytest.raises(ValueError, match="non-canonical host"):
         GitHubAuthInspector(token=secret, api_base_url="https://evil.example.com", use_gh_cli=False)
 
 

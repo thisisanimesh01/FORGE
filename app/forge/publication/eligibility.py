@@ -270,6 +270,24 @@ class ContributionEligibilityService:
                 reasons=["Target GitHub repository is inaccessible, archived, or disabled."],
             )
 
+        if not repo_identity.target_branch_head_sha:
+            return ContributionEligibilityArtifact(
+                eligibility_id=elig_id,
+                run_id=dossier.run_id,
+                finding_id=dossier.finding_id,
+                decision=EligibilityDecision.INCONCLUSIVE,
+                account_login=auth_status.account_login,
+                repository_full_name=target_name,
+                target_revision=repo_identity.head_sha,
+                patch_digest=dossier.patch_digest,
+                regression_test_digest=reg_digest,
+                dossier_id=dossier.dossier_id,
+                auth_status=auth_status,
+                repo_identity=repo_identity,
+                policy_report=policy_report,
+                reasons=["Target upstream branch revision could not be verified (unknown target revision)."],
+            )
+
         if repo_identity.is_stale_against_target:
             return ContributionEligibilityArtifact(
                 eligibility_id=elig_id,
@@ -448,10 +466,16 @@ class ContributionEligibilityService:
             return None
         record = records[-1]
         expected_digest = record.details.get("artifact_digest")
+        if not expected_digest:
+            raise ValueError("Persisted contribution eligibility is missing mandatory artifact_digest.")
         actual_digest = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
-        if expected_digest and actual_digest != expected_digest:
+        if actual_digest != expected_digest:
             raise ValueError("Persisted contribution eligibility digest integrity check failed.")
         artifact = ContributionEligibilityArtifact.model_validate_json(record.content)
         if artifact.run_id != run_id or artifact.finding_id != record.finding_id:
             raise ValueError("Persisted contribution eligibility run/finding binding mismatch.")
+        if record.details.get("patch_digest") != artifact.patch_digest or not artifact.dossier_id:
+            raise ValueError("Persisted contribution eligibility repair artifact binding mismatch.")
+        if not artifact.approval_required:
+            raise ValueError("Persisted contribution eligibility violated mandatory approval_required invariant.")
         return artifact

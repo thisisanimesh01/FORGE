@@ -125,19 +125,21 @@ class ContributionPolicyReport(BaseModel):
     license_detected: Optional[str] = None
     security_disclosure_channel: Optional[str] = None
     prompt_injection_detected: bool = False
+    policy_truncation_or_read_error: bool = False
     rules: List[PolicyRuleMatch] = Field(default_factory=list)
     reasons: List[str] = Field(default_factory=list)
     required_actions: List[str] = Field(default_factory=list)
 
 
-def _is_allowed_api_url(api_base_url: str) -> bool:
+def _is_canonical_github_api_url(api_base_url: str) -> bool:
     parsed = urlparse(api_base_url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme == "https" and host == "api.github.com":
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() == "api.github.com"
+
+
+def _is_synthetic_test_token(token: Optional[str]) -> bool:
+    if not token:
         return True
-    if parsed.scheme in {"http", "https"} and host in {"127.0.0.1", "localhost", "::1"}:
-        return True
-    return False
+    return token.startswith(("ghp_test_", "test_", "synthetic_", "mock_"))
 
 
 def _sanitize_text(text: str, token: Optional[str] = None) -> str:
@@ -180,12 +182,21 @@ class GitHubAuthInspector:
         client: Optional[httpx.Client] = None,
         use_gh_cli: bool = True,
     ) -> None:
-        if not _is_allowed_api_url(api_base_url):
-            raise ValueError(f"Refusing to send GitHub credentials to untrusted host: {api_base_url}")
+        is_mock_transport = client is not None and isinstance(
+            getattr(client, "_transport", None), httpx.MockTransport
+        )
         self._api_base_url = api_base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._client = client
         self._token, self._auth_source = self._resolve_token(token, use_gh_cli=use_gh_cli)
+        if not _is_canonical_github_api_url(self._api_base_url):
+            raise ValueError(
+                f"Refusing to send GitHub credentials to non-canonical host: {api_base_url}"
+            )
+        if is_mock_transport and self._token and not _is_synthetic_test_token(self._token):
+            raise ValueError(
+                "Refusing to use non-synthetic credentials with an injected mock transport."
+            )
 
     def __repr__(self) -> str:
         return f"<GitHubAuthInspector api_base_url='{self._api_base_url}' auth_source='{self._auth_source}'>"
@@ -216,12 +227,19 @@ class GitHubAuthInspector:
     def has_credentials(self) -> bool:
         return bool(self._token)
 
-    def _request_get(self, path: str, params: Optional[Dict[str, Any]] = None) -> httpx.Response:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+    ) -> httpx.Response:
         if not path.startswith("/"):
             path = "/" + path
         url = f"{self._api_base_url}{path}"
-        if not _is_allowed_api_url(url):
-            raise ValueError(f"Blocked request to untrusted URL: {url}")
+        if not _is_canonical_github_api_url(url):
+            raise ValueError(f"Blocked request to non-canonical GitHub URL: {url}")
 
         headers = {
             "Accept": "application/vnd.github+json",
@@ -231,18 +249,50 @@ class GitHubAuthInspector:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
 
-        client = self._client or httpx.Client(timeout=self._timeout)
+        client = self._client or httpx.Client(
+            timeout=self._timeout,
+            follow_redirects=False,
+            trust_env=False,
+        )
         close_after = self._client is None
         try:
             last_exc: Optional[Exception] = None
             for attempt in range(3):
                 try:
-                    resp = client.get(url, headers=headers, params=params)
-                    if len(resp.content) > MAX_API_RESPONSE_BYTES:
-                        raise ValueError("GitHub API response exceeded maximum allowed size.")
-                    if resp.status_code in {429, 502, 503} and attempt < 2:
-                        continue
-                    return resp
+                    with client.stream(
+                        method,
+                        url,
+                        headers=headers,
+                        params=params,
+                        json=json_body,
+                    ) as resp:
+                        if 300 <= resp.status_code < 400:
+                            raise ValueError(
+                                f"Rejected untrusted HTTP redirect ({resp.status_code}) from GitHub API."
+                            )
+                        chunks: List[bytes] = []
+                        total_bytes = 0
+                        for chunk in resp.iter_bytes():
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_API_RESPONSE_BYTES:
+                                raise ValueError("GitHub API response exceeded maximum allowed size.")
+                            chunks.append(chunk)
+                        raw_body = b"".join(chunks)
+                        if resp.status_code in {429, 502, 503} and attempt < 2:
+                            continue
+                        clean_headers = httpx.Headers(
+                            [
+                                (k, v)
+                                for k, v in resp.headers.multi_items()
+                                if k.lower() != "content-encoding"
+                            ]
+                        )
+                        return httpx.Response(
+                            status_code=resp.status_code,
+                            headers=clean_headers,
+                            content=raw_body,
+                            request=resp.request,
+                        )
                 except httpx.TimeoutException as exc:
                     last_exc = exc
                     if attempt < 2:
@@ -253,6 +303,12 @@ class GitHubAuthInspector:
         finally:
             if close_after:
                 client.close()
+
+    def _request_get(self, path: str, params: Optional[Dict[str, Any]] = None) -> httpx.Response:
+        return self._request("GET", path, params=params)
+
+    def _request_post(self, path: str, json_body: Optional[Dict[str, Any]] = None) -> httpx.Response:
+        return self._request("POST", path, json_body=json_body)
 
     def inspect_auth(self) -> GitHubAuthStatus:
         """Verify authentication status via read-only GET /user."""
@@ -351,12 +407,28 @@ class GitHubAuthInspector:
             admin=_perm("admin"),
         )
         parent = data.get("parent") or {}
-        default_branch = data.get("default_branch")
+        is_fork = bool(data.get("fork", identity.is_fork))
+        upstream_full = parent.get("full_name") or identity.upstream_full_name
+        up_owner = identity.upstream_owner
+        up_repo = identity.upstream_repo
+        target_data = data
+        if is_fork and upstream_full and "/" in upstream_full and not (up_owner and up_repo):
+            up_owner, up_repo = upstream_full.split("/", 1)
+            try:
+                up_resp = self._request_get(f"/repos/{up_owner}/{up_repo}")
+                if up_resp.status_code == 200:
+                    target_data = up_resp.json()
+            except Exception:
+                pass
+
+        default_branch = target_data.get("default_branch") or data.get("default_branch")
         target_sha: Optional[str] = None
         is_stale: Optional[bool] = None
+        target_q_owner = up_owner or owner
+        target_q_repo = up_repo or repo
         if default_branch:
             try:
-                br_resp = self._request_get(f"/repos/{owner}/{repo}/commits/{default_branch}")
+                br_resp = self._request_get(f"/repos/{target_q_owner}/{target_q_repo}/commits/{default_branch}")
                 if br_resp.status_code == 200:
                     target_sha = br_resp.json().get("sha")
                     if target_sha and identity.head_sha:
@@ -366,14 +438,16 @@ class GitHubAuthInspector:
 
         return identity.model_copy(
             update={
-                "is_fork": bool(data.get("fork", identity.is_fork)),
-                "upstream_full_name": parent.get("full_name") or identity.upstream_full_name,
+                "is_fork": is_fork,
+                "upstream_owner": up_owner,
+                "upstream_repo": up_repo,
+                "upstream_full_name": upstream_full,
                 "default_branch": default_branch or identity.default_branch,
                 "target_branch_head_sha": target_sha,
                 "is_stale_against_target": is_stale,
-                "visibility": data.get("visibility") or ("private" if data.get("private") else "public"),
-                "archived": bool(data.get("archived", False)),
-                "disabled": bool(data.get("disabled", False)),
+                "visibility": target_data.get("visibility") or ("private" if target_data.get("private") else "public"),
+                "archived": bool(target_data.get("archived", False)),
+                "disabled": bool(target_data.get("disabled", False)),
                 "accessible": True,
                 "permissions": perms,
             }
@@ -478,6 +552,7 @@ def analyze_contribution_policy(
     injection_detected = False
     license_detected: Optional[str] = None
     security_channel: Optional[str] = None
+    had_unreadable_or_truncated = False
 
     for rel in candidates:
         path = repo_root / rel
@@ -485,8 +560,12 @@ def analyze_contribution_policy(
             continue
         try:
             resolved = assert_contained_path(path, repo_root)
-            text = resolved.read_text(encoding="utf-8", errors="ignore")[:MAX_POLICY_FILE_BYTES]
+            raw_bytes = resolved.read_bytes()
+            if len(raw_bytes) > MAX_POLICY_FILE_BYTES:
+                had_unreadable_or_truncated = True
+            text = raw_bytes[:MAX_POLICY_FILE_BYTES].decode("utf-8", errors="ignore")
         except Exception:
+            had_unreadable_or_truncated = True
             continue
 
         source_files.append(rel)
@@ -537,9 +616,12 @@ def analyze_contribution_policy(
         decision = PolicyDecision.PROHIBITED
         reasons.append("Repository policy explicitly prohibits AI-generated contributions.")
         actions.append("Do not submit automated or AI-generated contributions to this repository.")
-    elif injection_detected:
+    elif injection_detected or had_unreadable_or_truncated:
         decision = PolicyDecision.NEEDS_REVIEW
-        reasons.append("Prompt-injection markers detected in repository documentation; human review required.")
+        if injection_detected:
+            reasons.append("Prompt-injection markers detected in repository documentation; human review required.")
+        if had_unreadable_or_truncated:
+            reasons.append("One or more policy documents were truncated or unreadable; human review required.")
         actions.append("Manually review policy documents before any contribution.")
     elif not source_files:
         decision = PolicyDecision.UNKNOWN
@@ -581,6 +663,7 @@ def analyze_contribution_policy(
         license_detected=license_detected,
         security_disclosure_channel=security_channel,
         prompt_injection_detected=injection_detected,
+        policy_truncation_or_read_error=had_unreadable_or_truncated,
         rules=rules,
         reasons=reasons,
         required_actions=actions,
