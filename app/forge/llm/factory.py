@@ -34,7 +34,7 @@ Security invariants
 """
 
 import os
-from typing import Optional
+from typing import Dict, Optional
 
 from forge.llm.fake import FakeLLMProvider
 from forge.llm.openai import OpenAICompatibleProvider
@@ -48,10 +48,10 @@ from forge.llm.provider import LLMProvider, LLMUnavailableError
 #: Default model IDs used when ``FORGE_LLM_MODEL`` is not set.
 _DEFAULT_MODELS: dict[str, str] = {
     "fake": "forge-fake-model",
-    "ollama": "llama3",
-    "groq": "llama-3.3-70b-versatile",
-    "gemini": "gemini-2.0-flash",
-    "deepseek": "deepseek-chat",
+    "ollama": "qwen3:4b",
+    "groq": "openai/gpt-oss-20b",
+    "gemini": "gemini-2.5-flash",
+    "deepseek": "deepseek-flash",
 }
 
 #: Base URL for each cloud provider's OpenAI-compatible endpoint.
@@ -220,6 +220,19 @@ def _build_deepseek_provider(model, settings) -> OpenAICompatibleProvider:
         model=resolved_model,
         api_base=api_base,
     )
+
+
+def describe_providers() -> Dict[str, dict]:
+    """Return sanitized descriptions for every supported provider.
+
+    Credentials are never included in the output.
+    """
+    from typing import Dict
+
+    result: Dict[str, dict] = {}
+    for name in ("fake", "ollama", "groq", "gemini", "deepseek"):
+        result[name] = describe_provider(name)
+    return result
 
 
 def describe_provider(provider_name: Optional[str] = None) -> dict:

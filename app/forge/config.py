@@ -109,6 +109,30 @@ class ForgeSettings(BaseSettings):
         description="Automatic cloud provider fallback is forbidden by security policy. Must remain False.",
     )
 
+    # Explicit operator authorization for cloud provider usage (opt-in).
+    # Distinct from allow_cloud_fallback: cloud usage may only run when the
+    # operator explicitly authorizes it for a selected provider.
+    allow_cloud_usage: bool = Field(
+        default=False,
+        description="Explicit operator authorization to use cloud providers for a selected provider",
+    )
+
+    # Bounded retry / backoff controls for provider invocations
+    llm_max_retries: int = Field(
+        default=1,
+        description="Maximum retry attempts for provider invocations (bounded)",
+    )
+    llm_retry_backoff_seconds: float = Field(
+        default=0.5,
+        description="Base backoff seconds for bounded provider retries (exponential)",
+    )
+
+    # Request budget control for provider invocations
+    llm_max_requests: Optional[int] = Field(
+        default=None,
+        description="Optional maximum number of provider requests per analysis run (None = unlimited)",
+    )
+
     def get_sanitized_dict(self) -> dict:
         """Return configuration as dictionary with all credentials redacted."""
         raw = self.model_dump()

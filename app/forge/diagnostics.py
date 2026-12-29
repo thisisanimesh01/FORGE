@@ -403,7 +403,7 @@ def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds
         from forge.llm.url_safety import URLSecurityError, validate_url_target
 
         base_url = cfg.ollama_base_url.rstrip("/")
-        req_model = cfg.llm_model or "llama3"
+        req_model = cfg.llm_model or "qwen3:4b"
         tags_url = f"{base_url}/api/tags"
 
         class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
