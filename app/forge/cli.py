@@ -676,6 +676,72 @@ def _run_unified_cli(
                         repo_root=acquired.workspace_path,
                     )
                     service.persist_root_cause(handoff, report)
+                repair_dossier_payload = None
+                repair_error = None
+                if report is not None and successful_plan is not None:
+                    try:
+                        from forge.workflow.p15_repair import P15RepairService
+
+                        repair_service = P15RepairService(
+                            store=store,
+                            workspace_root=acquired.workspace_path,
+                        )
+                        repair_service.validate_reproduction_to_repair_handoff(
+                            handoff,
+                            successful_plan,
+                            successful_execution,
+                            report,
+                            repo_root=acquired.workspace_path,
+                        )
+                        repair_plan = repair_service.build_repair_plan(
+                            handoff,
+                            report,
+                            repo_root=acquired.workspace_path,
+                        )
+                        active_provider = resolved_provider if (not no_llm and not static_only) else None
+                        candidate_patch, patch_record, model_test_code = repair_service.generate_candidate_patch(
+                            handoff,
+                            report,
+                            repair_plan,
+                            acquired.workspace_path,
+                            provider=active_provider,
+                            provider_name=getattr(route, "provider", None) if active_provider is not None else None,
+                            model_name=getattr(route, "model", None) if active_provider is not None else None,
+                        )
+                        try:
+                            regression_test = repair_service.generate_regression_test(
+                                handoff,
+                                successful_plan,
+                                report,
+                                acquired.workspace_path,
+                                custom_test_code=model_test_code,
+                                provenance="genuine_model" if model_test_code else "deterministic",
+                            )
+                        except ValueError:
+                            if not model_test_code:
+                                raise
+                            regression_test = repair_service.generate_regression_test(
+                                handoff,
+                                successful_plan,
+                                report,
+                                acquired.workspace_path,
+                                custom_test_code=None,
+                                provenance="deterministic",
+                            )
+                        dossier = repair_service.verify_candidate_repair(
+                            handoff,
+                            successful_plan,
+                            report,
+                            repair_plan,
+                            candidate_patch,
+                            patch_record,
+                            regression_test,
+                            acquired.workspace_path,
+                        )
+                        repair_service.persist_repair_dossier(handoff, dossier)
+                        repair_dossier_payload = dossier.model_dump(mode="json")
+                    except Exception as repair_exc:
+                        repair_error = redact_secrets(str(repair_exc)) or type(repair_exc).__name__
                 p15_results = {
                     "handoff": handoff.model_dump(mode="json"),
                     "plans": [
@@ -697,6 +763,8 @@ def _run_unified_cli(
                         for e in executions
                     ],
                     "root_cause": report.model_dump(mode="json") if report is not None else None,
+                    "repair_dossier": repair_dossier_payload,
+                    "repair_error": repair_error,
                 }
             except Exception as exc:
                 message = redact_secrets(str(exc)) or type(exc).__name__
@@ -5679,6 +5747,10 @@ def p15_resume(
                 repo_root=repo_root,
             )
             service.persist_root_cause(handoff, report)
+        from forge.workflow.p15_repair import P15RepairService
+
+        repair_service = P15RepairService(store=store, workspace_root=repo_root)
+        persisted_dossier = repair_service.load_repair_dossier(run_id)
         data: Dict[str, Any] = {
             "run_id": run_id,
             "handoff": handoff.model_dump(mode="json"),
@@ -5701,6 +5773,7 @@ def p15_resume(
                 for e in executions
             ],
             "root_cause": report.model_dump(mode="json") if report is not None else None,
+            "repair_dossier": persisted_dossier.model_dump(mode="json") if persisted_dossier is not None else None,
         }
         if format == "json":
             typer.echo(_json.dumps(data, indent=2))
@@ -5710,6 +5783,12 @@ def p15_resume(
                 typer.echo(f"- plan {p['plan_id']} strategy={p['strategy']} executable={p['executable']}")
             for e in data["executions"]:
                 typer.echo(f"- execution {e['plan_id']} status={e['status']}")
+            if persisted_dossier is not None:
+                typer.echo(
+                    f"- repair dossier {persisted_dossier.dossier_id} "
+                    f"status={persisted_dossier.actual_verification_status} "
+                    f"patch={persisted_dossier.patch_digest[:12]}"
+                )
     except Exception as exc:
         message = redact_secrets(str(exc)) or type(exc).__name__
         typer.secho(f"P15 resume failed: {message}", fg=typer.colors.RED, err=True)
