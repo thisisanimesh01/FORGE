@@ -36,6 +36,8 @@ class AnalysisResult:
     files_analyzed: int = 0
     files_excluded: int = 0
     files_skipped: int = 0
+    files_unsupported: int = 0
+    files_failed: int = 0
     resource_limits: dict = field(default_factory=dict)
     warnings: List[AnalysisWarning] = field(default_factory=list)
     duration_seconds: float = 0.0
@@ -43,6 +45,11 @@ class AnalysisResult:
     run_id: Optional[str] = None
     model_provider: Optional[str] = None
     model_invocation: Optional[Dict[str, Any]] = None
+    coverage: Optional[Any] = None
+    findings: List[Dict[str, Any]] = field(default_factory=list)
+    rejected_findings: List[Dict[str, Any]] = field(default_factory=list)
+    selected_finding: Optional[Dict[str, Any]] = None
+    selection_index: Optional[int] = None
 
     def to_markdown(self) -> str:
         lines = [f"# Analysis Result: {self.run_id or 'unknown'}", f"**Mode**: {self.analysis_mode}"]
@@ -52,12 +59,32 @@ class AnalysisResult:
             lines.append(self.repository_map.render_markdown_summary())
         for w in self.warnings:
             lines.append(f"- {w.message}")
+        if self.coverage is not None:
+            counts = getattr(self.coverage, "counts", None) or {}
+            total = getattr(self.coverage, "total", None)
+            lines.append(
+                f"**Coverage**: total={total} "
+                + " ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+            )
+        if self.findings:
+            lines.append(f"**Findings**: {len(self.findings)}")
+        if self.rejected_findings:
+            lines.append(f"**Rejected findings**: {len(self.rejected_findings)}")
+        if self.selected_finding is not None:
+            ident = self.selected_finding.get("finding_id") or self.selected_finding.get("run_id")
+            lines.append(f"**Selected finding**: {ident or 'unknown'}")
         return "\n".join(lines)
 
     def to_json(self) -> str:
         import json as _json
 
         rmap = self.repository_map.model_dump() if self.repository_map is not None else None
+        coverage_data = None
+        if self.coverage is not None:
+            if hasattr(self.coverage, "model_dump"):
+                coverage_data = self.coverage.model_dump()
+            elif isinstance(self.coverage, dict):
+                coverage_data = self.coverage
         return _json.dumps(
             {
                 "repository_identity": self.repository_identity,
@@ -70,6 +97,8 @@ class AnalysisResult:
                 "files_analyzed": self.files_analyzed,
                 "files_excluded": self.files_excluded,
                 "files_skipped": self.files_skipped,
+                "files_unsupported": self.files_unsupported,
+                "files_failed": self.files_failed,
                 "resource_limits": self.resource_limits,
                 "warnings": [{"message": w.message, "level": w.level} for w in self.warnings],
                 "duration_seconds": self.duration_seconds,
@@ -77,6 +106,11 @@ class AnalysisResult:
                 "run_id": self.run_id,
                 "model_provider": self.model_provider,
                 "model_invocation": self.model_invocation,
+                "coverage": coverage_data,
+                "findings": self.findings,
+                "rejected_findings": self.rejected_findings,
+                "selected_finding": self.selected_finding,
+                "selection_index": self.selection_index,
             },
             indent=2,
         )
@@ -124,68 +158,49 @@ def inspect_path(
     json_output: bool = typer.Option(
         False, "--json", help="Output analysis result as JSON"
     ),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", help="Explicit provider name (fake, ollama, groq, gemini, deepseek)"
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", help="Explicit model identifier"
+    ),
+    local_only: bool = typer.Option(
+        False, "--local-only", help="Restrict model execution to local providers (ollama/fake)"
+    ),
+    static_only: bool = typer.Option(
+        False, "--static-only", help="Disable all model providers (static-only analysis)"
+    ),
+    cloud: bool = typer.Option(
+        False, "--cloud", help="Explicitly authorize cloud provider usage for a selected provider"
+    ),
+    fallback_order: Optional[str] = typer.Option(
+        None, "--fallback-order", help="Comma-separated provider fallback order (operator-configured)"
+    ),
 ) -> None:
     """Unified single-command CLI for repository intelligence.
 
     Bare-path workflow: `forge <path>` is equivalent to `forge inspect-path <path>`.
     """
-    result = _run_unified_cli(path, no_llm=no_llm)
+    fallback_list: Optional[List[str]] = None
+    if fallback_order:
+        fallback_list = [item.strip() for item in fallback_order.split(",") if item.strip()]
+    result = _run_unified_cli(
+        path,
+        no_llm=no_llm,
+        provider=provider,
+        model=model,
+        local_only=local_only,
+        static_only=static_only,
+        cloud=cloud,
+        fallback_order=fallback_list,
+        json_output=json_output,
+    )
     if json_output:
         typer.echo(result.to_json())
     else:
         typer.echo("")
         typer.echo(result.to_markdown())
         typer.echo("")
-
-
-def _survey_repository_files(
-    repo_root: Path,
-    max_file_size_bytes: int = 500_000,
-) -> Dict[str, int]:
-    """Classify repository files using traversal evidence.
-
-    Returns a dict with ``discovered``, ``analyzed``, ``excluded`` and
-    ``skipped`` counts derived from an actual filesystem traversal.
-    """
-    import os
-
-    from forge.repository.detector import EXCLUDED_DIRS
-    from forge.repository.protection import is_protected_name, is_protected_path
-    from forge.repository.validation import assert_contained_path
-
-    root = repo_root.resolve()
-    counts: Dict[str, int] = {"discovered": 0, "analyzed": 0, "excluded": 0, "skipped": 0}
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for filename in filenames:
-            file_path = Path(dirpath) / filename
-            counts["discovered"] += 1
-            try:
-                resolved = assert_contained_path(file_path, root)
-            except Exception:
-                counts["skipped"] += 1
-                continue
-            if is_protected_path(resolved, base_dir=root) or is_protected_name(filename):
-                counts["skipped"] += 1
-                continue
-            parent = resolved.parent
-            under_excluded = False
-            for part in parent.relative_to(root).parts:
-                if part in EXCLUDED_DIRS:
-                    under_excluded = True
-                    break
-            if under_excluded or is_protected_path(parent, base_dir=root):
-                counts["excluded"] += 1
-                continue
-            if filename.endswith(".py"):
-                try:
-                    if resolved.stat().st_size > max_file_size_bytes:
-                        counts["skipped"] += 1
-                        continue
-                except OSError:
-                    counts["skipped"] += 1
-                    continue
-                counts["analyzed"] += 1
-    return counts
 
 
 def _verify_provider_model_available(provider: Any, settings: Any) -> None:
@@ -220,10 +235,27 @@ def _invoke_model_for_repo(
     provider: Any,
     repo_map: "RepositoryMap",
     target: str,
+    repo_root: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Invoke the configured provider once with the repository context."""
+    """Invoke the configured provider once and validate the model output contract.
+
+    The response is parsed against a typed contract. Malformed, truncated,
+    unsupported or fabricated findings are rejected. The result records
+    provider/model provenance, execution type (genuine vs mock), request
+    and retry counts, and the validated findings. An unusable model
+    response is reported via ``contract_valid=False`` and never
+    produces findings.
+    """
     from forge.repository.architecture import build_context_prompt
     from forge.llm.models import ChatMessage, LLMRequest, MessageRole
+    from forge.llm.model_output_contract import parse_model_analysis_output, ground_model_findings
+    from forge.llm.fake import FakeLLMProvider
+
+    is_mock = isinstance(provider, FakeLLMProvider)
+    execution = "mock" if is_mock else "genuine"
+
+    if repo_root is None:
+        repo_root = Path(target).resolve()
 
     context = build_context_prompt(repo_map, max_char_budget=8000)
     request = LLMRequest(
@@ -232,7 +264,7 @@ def _invoke_model_for_repo(
                 role=MessageRole.USER,
                 content=(
                     "You are the FORGE repository intelligence engine. "
-                    f"Analyze the repository context below for structure and dependencies. Target: {target}"
+                    f"Analyze the bounded repository context below for structure and dependencies. Target: {target}"
                 ),
             ),
             ChatMessage(role=MessageRole.USER, content=context),
@@ -245,28 +277,73 @@ def _invoke_model_for_repo(
     response = provider.generate(request)
     duration = time.time() - start
     content = getattr(response, "content", None)
-    return {
+    payload: Dict[str, Any] = {
         "provider": type(provider).__name__,
         "model": _provider_model_label(provider),
+        "execution": execution,
         "invoked": True,
-        "success": True,
+        "success": isinstance(content, str) and bool(content.strip()),
         "finish_reason": getattr(response, "finish_reason", None),
-        "response_chars": len((content or "").strip()) if content else 0,
+        "response_chars": len(str(content).strip()) if content else 0,
         "duration_seconds": duration,
+        "request_count": 1,
+        "retry_count": 0,
+        "contract_valid": False,
+        "parse_error": None,
+        "findings": [],
+        "rejected": [],
     }
+    if not isinstance(content, str) or not content.strip():
+        payload["success"] = False
+        payload["parse_error"] = "model response is empty"
+        return payload
+    contract, error = parse_model_analysis_output(content)
+    if contract is None:
+        payload["parse_error"] = error
+        return payload
+    payload["contract_valid"] = True
+    grounded, rejected = ground_model_findings(contract, repo_root)
+    payload["findings"] = [g.model_dump() for g in grounded]
+    payload["rejected"] = [r.model_dump() for r in rejected]
+    return payload
 
 
-def _run_unified_cli(path: str, no_llm: bool = False) -> AnalysisResult:
-    """Run the unified single-command CLI workflow for repository intelligence.
+def _candidate_source_valid(repo_root: Path, candidate: "CandidateFinding") -> Tuple[bool, Optional[str]]:
+    """Validate that a candidate points at an existing source location."""
+    from pathlib import PurePosixPath
 
-    This function handles the `forge inspect-path <path>` command,
-    initiating a read-only repository intelligence workflow and producing
-    a structured AnalysisResult.
+    pure = PurePosixPath(candidate.affected_file)
+    if pure.is_absolute() or not pure.parts or ".." in pure.parts:
+        return False, f"unsafe affected file: {candidate.affected_file}"
+    file_path = repo_root.joinpath(*pure.parts)
+    if not file_path.is_file():
+        return False, f"affected file does not exist: {candidate.affected_file}"
+    try:
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False, f"cannot read affected file: {candidate.affected_file}"
+    if candidate.start_line < 1 or candidate.end_line < candidate.start_line or candidate.end_line > len(lines):
+        return False, f"line range out of bounds for {candidate.affected_file}"
+    return True, None
 
-    Supports two modes:
-    - Static-only mode (--no-llm): pure AST/index analysis
-    - Model-backed mode: a single genuine provider invocation with the
-      repository context (only when the provider and model are available)
+
+def _run_unified_cli(
+    path: str,
+    no_llm: bool = False,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    local_only: bool = False,
+    static_only: bool = False,
+    cloud: bool = False,
+    fallback_order: Optional[List[str]] = None,
+    json_output: bool = False,
+) -> AnalysisResult:
+    """Run the unified single-command CLI workflow.
+
+    Stages: repository acquisition, repository intelligence, bounded
+    defect discovery, evidence validation, prioritization, numbered
+    finding display, operator selection, and persistence of the selected
+    finding. Stops before any repair execution.
     """
     from forge.config import get_settings
     from forge.repository import (
@@ -281,6 +358,18 @@ def _run_unified_cli(path: str, no_llm: bool = False) -> AnalysisResult:
         validate_target,
     )
     from forge.llm.factory import get_provider, LLMUnavailableError
+    from forge.llm.routing import resolve_provider_route
+    from forge.workflow.p14_selection import (
+        CandidateFinding,
+        dedupe_candidates,
+        prioritize_findings,
+        select_finding_interactively,
+        survey_repository_coverage,
+        persist_selected_finding,
+    )
+    from forge.schemas import FindingConfidence, FindingSeverity
+
+    import ast as _ast
 
     start_time = time.time()
     warnings: List[AnalysisWarning] = []
@@ -313,19 +402,35 @@ def _run_unified_cli(path: str, no_llm: bool = False) -> AnalysisResult:
         raise typer.Exit(code=1) from None
 
     settings = get_settings()
-    provider = None
 
-    # If not no-llm, resolve and verify the configured provider and model.
-    # --no-llm must never contact the model provider.
-    if not no_llm:
-        provider_name = settings.llm_provider or "fake"
-        model_name = settings.llm_model or None
+    # Bounded provider routing policy.
+    route = resolve_provider_route(
+        explicit_provider=provider,
+        explicit_model=model,
+        local_only=local_only,
+        static_only=static_only or no_llm,
+        cloud=cloud,
+        fallback_order=fallback_order,
+        settings=settings,
+    )
+
+    if provider is not None and not route.allowed:
+        typer.secho(
+            f"Provider '{provider}' is not authorized under policy: {route.reason or 'blocked'}",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+
+    use_model = (not no_llm) and (not static_only) and route.allowed
+    resolved_provider = None
+    if use_model:
         try:
-            provider = get_provider(provider_name=provider_name, model=model_name)
-            _verify_provider_model_available(provider, settings)
+            resolved_provider = get_provider(provider_name=route.provider, model=route.model)
+            _verify_provider_model_available(resolved_provider, settings)
         except LLMUnavailableError as exc:
+            message = redact_secrets(str(exc))
             typer.secho(
-                f"LLM model unavailable: {redact_secrets(str(exc))}",
+                f"LLM model unavailable: {message}",
                 fg=typer.colors.RED,
                 err=True,
             )
@@ -343,11 +448,13 @@ def _run_unified_cli(path: str, no_llm: bool = False) -> AnalysisResult:
 
     try:
         intel = detect_repository(acquired.workspace_path)
-        survey = _survey_repository_files(acquired.workspace_path)
-        files_discovered = survey["discovered"]
-        files_analyzed = survey["analyzed"]
-        files_excluded = survey["excluded"]
-        files_skipped = survey["skipped"]
+        coverage = survey_repository_coverage(acquired.workspace_path)
+        files_discovered = coverage.total
+        files_analyzed = coverage.counts.get("analyzed", 0)
+        files_excluded = coverage.counts.get("excluded", 0)
+        files_skipped = coverage.counts.get("skipped", 0)
+        files_unsupported = coverage.counts.get("unsupported", 0)
+        files_failed = coverage.counts.get("failed", 0)
 
         index = get_incremental_index(acquired.workspace_path)
         symbols, _call_graph, _module_graph, _summary = index.build()
@@ -372,12 +479,58 @@ def _run_unified_cli(path: str, no_llm: bool = False) -> AnalysisResult:
         dependency_evidence = bool(intel.configuration_files)
         test_infrastructure = bool(getattr(intel, "test_directories", []))
 
-        analysis_mode = "static-only" if no_llm else "model-backed"
-        model_invocation: Optional[Dict[str, Any]] = None
+        analysis_mode = "model-backed" if (use_model and resolved_provider is not None) else "static-only"
 
-        if not no_llm and provider is not None:
+        # ---------------------------------------------------------
+        # Bounded defect discovery
+        # ---------------------------------------------------------
+        candidates: List[CandidateFinding] = []
+        rejected_findings: List[Dict[str, Any]] = []
+
+        # 1. Deterministic syntax scan over analyzed Python files.
+        for entry in coverage.entries:
+            if entry.category != "analyzed":
+                continue
+            file_path = acquired.workspace_path / entry.path
             try:
-                model_invocation = _invoke_model_for_repo(provider, repo_map, path)
+                source = file_path.read_text(encoding="utf-8")
+                _ast.parse(source)
+            except SyntaxError as exc:
+                start_line = exc.lineno or 1
+                candidates.append(
+                    CandidateFinding(
+                        finding_id=f"find_syntax_{entry.path}:{start_line}",
+                        title=f"SyntaxError in {entry.path}",
+                        description=f"SyntaxError: {exc.msg} (line {start_line})",
+                        severity=FindingSeverity.MEDIUM,
+                        confidence=FindingConfidence.MEDIUM,
+                        affected_file=entry.path,
+                        start_line=start_line,
+                        end_line=start_line,
+                        defect_category="syntax_error",
+                        classification="confirmed",
+                        source="static",
+                    )
+                )
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                rejected_findings.append(
+                    {
+                        "index": None,
+                        "reason": f"cannot analyze source file {entry.path}: {redact_secrets(str(exc))}",
+                    }
+                )
+
+        # 2. Model-derived findings (only after model output contract
+        #    validation and repo grounding succeeded).
+        model_invocation: Optional[Dict[str, Any]] = None
+        if use_model and resolved_provider is not None:
+            try:
+                model_invocation = _invoke_model_for_repo(
+                    resolved_provider,
+                    repo_map,
+                    path,
+                    repo_root=acquired.workspace_path,
+                )
             except Exception as exc:
                 message = redact_secrets(str(exc)) or type(exc).__name__
                 typer.secho(
@@ -385,7 +538,121 @@ def _run_unified_cli(path: str, no_llm: bool = False) -> AnalysisResult:
                     fg=typer.colors.RED,
                     err=True,
                 )
-                raise typer.Exit(code=1) from None
+                model_invocation = None
+            if model_invocation is not None:
+                if not model_invocation.get("success"):
+                    typer.secho(
+                        "Model-backed analysis produced no usable model response",
+                        fg=typer.colors.YELLOW,
+                        err=True,
+                    )
+                if not model_invocation.get("contract_valid"):
+                    parse_error = model_invocation.get("parse_error")
+                    typer.secho(
+                        f"Model-backed analysis unusable (model output rejected): {redact_secrets(str(parse_error))}",
+                        fg=typer.colors.YELLOW,
+                        err=True,
+                    )
+                for finding in model_invocation.get("findings", []) or []:
+                    candidates.append(
+                        CandidateFinding(
+                            finding_id=f"find_model_{finding['affected_file']}:{finding['start_line']}",
+                            title=finding["title"],
+                            description=finding["description"],
+                            severity=FindingSeverity(finding["severity"]),
+                            confidence=FindingConfidence(finding["confidence"]),
+                            affected_file=finding["affected_file"],
+                            start_line=finding["start_line"],
+                            end_line=finding["end_line"],
+                            defect_category=finding["defect_category"],
+                            classification="suspected",
+                            source="model",
+                            limitations="Model-proposed finding; awaiting deterministic evidence validation.",
+                        )
+                    )
+                for rejection in model_invocation.get("rejected", []) or []:
+                    rejected_findings.append(
+                        {
+                            "index": rejection.get("index"),
+                            "reason": rejection.get("reason"),
+                        }
+                    )
+
+        # 3. Evidence validation of each candidate.
+        validated: List[CandidateFinding] = []
+        for candidate in candidates:
+            ok, reason = _candidate_source_valid(acquired.workspace_path, candidate)
+            if not ok:
+                typer.secho(
+                    f"Rejecting candidate {candidate.finding_id}: {reason}",
+                    fg=typer.colors.YELLOW,
+                    err=True,
+                )
+                rejected_findings.append(
+                    {"index": None, "reason": reason}
+                )
+                candidate = candidate.model_copy(update={"classification": "rejected"})
+            validated.append(candidate)
+
+        # 4. Deduplication and prioritization.
+        deduped = dedupe_candidates(validated)
+        ordered = prioritize_findings(
+            [c for c in deduped if c.classification != "rejected"]
+        ) + [c for c in deduped if c.classification == "rejected"]
+
+        # 5. Numbered finding display entries.
+        display_entries: List[Dict[str, Any]] = []
+        for idx, candidate in enumerate(ordered, start=1):
+            display_entries.append(
+                {
+                    "number": idx,
+                    "finding_id": candidate.finding_id,
+                    "severity": candidate.severity.value,
+                    "title": candidate.title,
+                    "evidence_classification": candidate.classification,
+                    "source_location": f"{candidate.affected_file}:{candidate.start_line}-{candidate.end_line}",
+                    "confidence": candidate.confidence.value,
+                    "affected_files": [candidate.affected_file],
+                    "defect_category": candidate.defect_category,
+                    "description": candidate.description,
+                }
+            )
+
+        # 6. Operator selection (interactive only; JSON output never prompts).
+        selection_index: Optional[int] = None
+        selected_finding: Optional[Dict[str, Any]] = None
+        if not json_output:
+            selection_index = select_finding_interactively(display_entries, input_stream=sys.stdin)
+        if selection_index is not None and selection_index < len(ordered):
+            chosen = ordered[selection_index]
+            try:
+                from forge.storage.store import ForgeStore
+
+                store = ForgeStore(db_path=Path(settings.db_path))
+                persisted = persist_selected_finding(
+                    store,
+                    chosen,
+                    repo_revision=acquired.resolved_commit_sha,
+                )
+                try:
+                    store.finish_run(persisted["run_id"], status="completed")
+                except Exception:
+                    pass
+                selected_finding = persisted
+            except Exception as exc:
+                message = redact_secrets(str(exc)) or type(exc).__name__
+                typer.secho(
+                    f"Failed to persist selected finding: {message}",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
+
+        resource_limits: Dict[str, Any] = {
+            "max_steps": settings.max_steps,
+            "step_timeout_seconds": settings.step_timeout_seconds,
+            "provider_max_retries": getattr(route, "max_retries", None),
+            "provider_max_requests": getattr(route, "request_budget", None),
+        }
 
         result = AnalysisResult(
             repository_identity={
@@ -402,33 +669,67 @@ def _run_unified_cli(path: str, no_llm: bool = False) -> AnalysisResult:
             files_analyzed=files_analyzed,
             files_excluded=files_excluded,
             files_skipped=files_skipped,
+            files_unsupported=files_unsupported,
+            files_failed=files_failed,
+            resource_limits=resource_limits,
             warnings=warnings,
             duration_seconds=time.time() - start_time,
             completed=True,
             run_id=f"run_{int(start_time)}",
-            model_provider=_provider_model_label(provider) if provider is not None else None,
+            model_provider=_provider_model_label(resolved_provider) if resolved_provider is not None else None,
             model_invocation=model_invocation,
+            coverage=coverage,
+            findings=display_entries,
+            rejected_findings=rejected_findings,
+            selected_finding=selected_finding,
+            selection_index=selection_index,
         )
 
         if no_llm:
             result.warnings.append(
                 AnalysisWarning(message="Static-only mode: LLM disabled per --no-llm flag")
             )
-        elif model_invocation is not None and model_invocation.get("success"):
+        elif static_only:
             result.warnings.append(
-                AnalysisWarning(
-                    message=(
-                        f"Model-backed analysis: provider invocation succeeded (model: {model_invocation.get('model') or 'unknown'})"
+                AnalysisWarning(message="Static-only mode: LLM providers disabled")
+            )
+        elif not use_model:
+            if provider is not None and not route.allowed:
+                result.warnings.append(
+                    AnalysisWarning(
+                        message=f"Provider '{provider}' is not authorized under policy: {route.reason or 'blocked'}"
                     )
                 )
-            )
+            else:
+                result.warnings.append(
+                    AnalysisWarning(message="Model unavailable; degraded to static-only analysis")
+                )
+        else:
+            if model_invocation is not None and model_invocation.get("success"):
+                result.warnings.append(
+                    AnalysisWarning(
+                        message=(
+                            f"Model-backed analysis: provider invocation succeeded (execution: {model_invocation.get('execution')}, model: {model_invocation.get('model') or 'unknown'})"
+                        )
+                    )
+                )
+                if not model_invocation.get("contract_valid"):
+                    result.warnings.append(
+                        AnalysisWarning(message="Model-backed analysis output rejected; no validated model findings")
+                    )
+            elif model_invocation is not None:
+                result.warnings.append(
+                    AnalysisWarning(message=f"Model-backed analysis unusable: {model_invocation.get('parse_error') or 'no usable output'}")
+                )
+            else:
+                result.warnings.append(
+                    AnalysisWarning(message="Model-backed analysis produced no usable model output")
+                )
 
     finally:
         cleanup_repository(acquired)
 
     return result
-
-
 def _version_callback(value: bool) -> None:
     """Print FORGE version and exit when --version / -V is passed."""
     if value:
@@ -579,11 +880,12 @@ def sandbox_doctor() -> None:
 def provider_doctor() -> None:
     """Diagnose LLM provider connectivity, credentials, and local model availability."""
     from forge.diagnostics import check_llm_provider
-    from forge.llm.factory import describe_provider
+    from forge.llm.factory import describe_provider, describe_providers
 
     settings = get_settings()
     info = describe_provider()
     check = check_llm_provider(settings)
+    provider_info = describe_providers()
 
     typer.echo("FORGE LLM Provider Diagnostics")
     typer.echo("------------------------------")
@@ -593,12 +895,50 @@ def provider_doctor() -> None:
     typer.echo(f"Network Required:    {'yes' if info['requires_network'] else 'no (local)'}")
     typer.echo(f"Cloud Fallback:      {'ENABLED (UNSAFE)' if settings.allow_cloud_fallback else 'DISABLED (enforced)'}")
 
+    for name in sorted(provider_info):
+        entry = provider_info[name]
+        state = "configured" if entry.get("credentials_configured") else "not configured"
+        typer.echo(
+            f"Provider {name}: model={entry.get('model') or '(provider default)'} "
+            f"credentials={state} network={'yes' if entry.get('requires_network') else 'no'}"
+        )
+
     if check.is_healthy:
         typer.secho(f"Status:              {check.category.label} {check.message}", fg=typer.colors.GREEN)
     else:
         typer.secho(f"Status:              {check.category.label} {check.message}", fg=typer.colors.YELLOW)
         if check.actionable_remediation:
             typer.echo(f"Actionable Guidance: {check.actionable_remediation}")
+
+
+@provider_app.command(name="import-credentials")
+def provider_import_credentials(
+    source: Optional[str] = typer.Option(
+        None,
+        "--source",
+        help="Path to the .env file to import from (default: FRIDAY .env)",
+    ),
+) -> None:
+    """Import explicitly authorized provider credentials from a local .env file.
+
+    Only allowlisted provider credential variables are imported into the
+    current process environment. Credential values are never printed.
+    """
+    import os
+
+    from forge.llm.credential_import import DEFAULT_CREDENTIAL_SOURCE, import_authorized_credentials
+
+    src = Path(source) if source else DEFAULT_CREDENTIAL_SOURCE
+    if not src.is_file():
+        typer.secho(f"Credential source not found: {src}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    imported = import_authorized_credentials(src, target=os.environ)
+    if imported:
+        typer.secho(
+            f"Imported {len(imported)} authorized provider credential variable(s): {', '.join(sorted(imported))}"
+        )
+    else:
+        typer.secho("No authorized provider credential variables found in source.")
 
 
 # --- Release & Artifact Integrity commands ---

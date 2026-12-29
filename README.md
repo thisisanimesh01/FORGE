@@ -135,6 +135,31 @@ Inspect an untrusted repository's architecture, dependencies, and symbols in rea
 forge inspect https://github.com/example/repo.git --branch main
 ```
 
+### Unified Repository Analysis and Interactive Selection (Phase 14)
+The exact command `forge <path>` runs the full evidence-driven workflow: repository acquisition, repository intelligence, bounded defect discovery, evidence validation, prioritization, numbered finding display, operator selection, and persistence of the selected finding. The workflow stops before any repair execution.
+
+```bash
+forge ~/Desktop/repository
+```
+
+Available flags on `forge inspect-path <path>`:
+- `--no-llm` / `--static-only`: static-only analysis; no LLM provider is contacted.
+- `--provider`, `--model`: explicit provider/model selection.
+- `--local-only`: restrict model execution to local providers (ollama/fake).
+- `--cloud`: explicitly authorize cloud provider usage for a selected provider.
+- `--fallback-order a,b`: operator-configured fallback ordering.
+- `--json`: emit the analysis result as JSON without interactive prompts.
+
+Behavior guarantees:
+- Model output must pass a typed contract and repository grounding; malformed, truncated, unsupported or fabricated findings are rejected.
+- Model-derived findings are reported as `suspected` pending deterministic evidence validation; only deterministic evidence may classify a finding as `confirmed`.
+- Findings are classified as `confirmed`, `suspected`, `unresolved` or `rejected`; rejected, duplicate and exhausted-budget entries remain visible in the analysis state.
+- Cloud providers (Groq, Gemini, DeepSeek) are never used implicitly; they require explicit `--cloud` authorization.
+- Authorized provider credentials can be imported from the FRIDAY `.env` (allowlisted variables only) using:
+```bash
+forge provider import-credentials [--source /path/to/.env]
+```
+
 ### End-to-End Orchestration Workflow
 Initiate an autonomous defect investigation:
 ```bash
@@ -211,8 +236,7 @@ The development roadmap of FORGE is **100% complete**:
 - **Phase 11**: Intelligent Repository Understanding (Architecture, Symbol Graphs, Impact Analysis)
 - **Phase 12**: Advanced Intelligence & Autonomous Defect Repair (Diagnosis, Planning, Patch Synthesis, Quality Gates)
 - **Phase 13**: Autonomous Engineering Orchestration & Production Readiness (M1–M5 Final Release)
-
-*There are no subsequent development phases (Phases 14+).*
+- **Phase 14**: Hybrid AI Intelligence, Defect Discovery and Interactive Selection (M1–M3 complete; repair pipeline deferred to Phase 15)
 
 ---
 

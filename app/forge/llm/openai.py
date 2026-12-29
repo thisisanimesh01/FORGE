@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 import httpx
@@ -228,6 +229,7 @@ class OpenAICompatibleProvider:
         timeout_seconds: Optional[float] = None,
         max_retries: int = 1,
         http_client: Optional[httpx.Client] = None,
+        retry_backoff_seconds: Optional[float] = None,
     ):
         import threading
         settings = get_settings()
@@ -237,6 +239,11 @@ class OpenAICompatibleProvider:
         self.api_base = raw_base.rstrip("/")
         self.timeout_seconds = timeout_seconds if timeout_seconds is not None else getattr(settings, "llm_timeout_seconds", 60.0)
         self.max_retries = max(0, max_retries)
+        self.retry_backoff_seconds = (
+            retry_backoff_seconds
+            if retry_backoff_seconds is not None
+            else getattr(settings, "llm_retry_backoff_seconds", 0.5)
+        )
         self._custom_client = http_client
         self._shared_client: Optional[httpx.Client] = None
         self._client_lock = threading.Lock()
@@ -382,17 +389,22 @@ class OpenAICompatibleProvider:
                         f"HTTP redirect (status {resp.status_code}) from LLM endpoint rejected by SSRF policy."
                     )
                 if resp.status_code >= 500 and attempt < total_attempts - 1:
+                    time.sleep(self.retry_backoff_seconds * (2 ** attempt))
                     continue
                 break
             except LLMUnavailableError:
                 raise
             except httpx.TimeoutException as exc:
-                if attempt == total_attempts - 1:
-                    raise LLMTimeoutError(f"LLM request timed out after {self.timeout_seconds}s: {exc}")
+                if attempt < total_attempts - 1:
+                    time.sleep(self.retry_backoff_seconds * (2 ** attempt))
+                    continue
+                raise LLMTimeoutError(f"LLM request timed out after {self.timeout_seconds}s: {exc}")
             except httpx.RequestError as exc:
-                if attempt == total_attempts - 1:
-                    sanitized_err = redact_secrets(str(exc))
-                    raise LLMUnavailableError(f"Network error connecting to LLM provider at {self.api_base}: {sanitized_err}")
+                if attempt < total_attempts - 1:
+                    time.sleep(self.retry_backoff_seconds * (2 ** attempt))
+                    continue
+                sanitized_err = redact_secrets(str(exc))
+                raise LLMUnavailableError(f"Network error connecting to LLM provider at {self.api_base}: {sanitized_err}")
 
         assert resp is not None  # Guard for type-checker
 
