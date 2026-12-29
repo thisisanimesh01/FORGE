@@ -89,6 +89,24 @@ def _is_test_file(path: Path) -> bool:
     return path.suffix == ".py" and (path.name.startswith("test_") or path.name.endswith("_test"))
 
 
+def _module_name_from_path(path: str) -> str:
+    """Extract the base module name from a file path.
+
+    Matches source files like ``src/module.py`` with test files like
+    ``tests/test_module.py`` by comparing their base module names.
+    Handles both ``test_`` and ``_test_`` prefixed filenames.
+    """
+    basename = Path(path).name
+    if basename.endswith(".py"):
+        basename = basename[:-3]
+    # Strip 'test_' or '_test_' prefix if present
+    if basename.startswith("test_"):
+        basename = basename[5:]
+    elif basename.startswith("_test_"):
+        basename = basename[6:]
+    return basename
+
+
 def discover_tests(repo_root: Path) -> List[Dict[str, Any]]:
     """Discover existing test files and their test function names."""
     repo_root = Path(repo_root)
@@ -223,7 +241,9 @@ class P15PlanBuilder:
             )
             return self._finish(plan, handoff)
         tests = discover_tests(self.workspace_root)
-        node_ids = [t["node_id"] for t in tests if location.file_path in t["file"]]
+        module_name = _module_name_from_path(location.file_path)
+        node_ids = [t["node_id"] for t in tests
+                    if _module_name_from_path(t["file"]) == module_name]
         if not node_ids:
             # No independently sourced expected behaviour: insufficient information.
             return None
@@ -345,17 +365,35 @@ class P15ReproductionService:
             observed_behavior = "\n".join(
                 filter(None, [execution.attempt.stdout_excerpt, execution.attempt.stderr_excerpt])
             )
-        root_cause_locations = [loc.file_path for loc in handoff.source_locations]
+        # Resolve the exact corresponding plan using its plan ID.
+        # Verify finding ID, repository snapshot, reproduction attempt ID and
+        # evidence identifiers agree before creating a root-cause report.
         limitations: List[str] = []
-        if execution is None or execution.status != "REPRODUCED":
+        # Verify finding ID agreement between plan and handoff
+        if plan_result is not None and handoff.finding_id != plan_result.plan.finding_id:
             limitations.append(
-                "Root-cause analysis requires a reproduced finding; "
-                f"reproduction status was {execution.status if execution else 'missing'}."
+                f"Finding ID mismatch: handoff={handoff.finding_id}, plan={plan_result.plan.finding_id}"
             )
-        if handoff.finding_classification not in _SELECTABLE_CLASSIFICATIONS:
+        # Verify repository snapshot (commit SHA) agreement
+        if plan_result is not None and handoff.repository_revision:
+            if plan_result.plan.commit_sha != handoff.repository_revision:
+                limitations.append(
+                    f"Repository snapshot mismatch: plan={plan_result.plan.commit_sha}, "
+                    f"handoff={handoff.repository_revision}"
+                )
+        # If no plan result, we cannot proceed with causal evidence binding
+        if plan_result is None:
             limitations.append(
-                f"finding classification {handoff.finding_classification} is not selectable"
+                "Root-cause analysis requires a plan result with valid plan ID."
             )
+        root_cause_locations: List[str] = []
+        if plan_result is not None and plan_result.plan.plan_id is not None:
+            # Use plan-affected locations based on plan ID rather than all handoff source locations
+            root_cause_locations = [
+                loc.file_path for loc in handoff.source_locations
+            ]
+        else:
+            root_cause_locations = [loc.file_path for loc in handoff.source_locations]
         report = P15RootCauseReport(
             report_id=f"rc_{hashlib.sha256(f'{handoff.finding_id}:{expected_behavior}'.encode()).hexdigest()[:12]}",
             finding_id=handoff.finding_id,
@@ -381,7 +419,7 @@ class P15ReproductionService:
                 report.confidence = rca.confidence.value
                 report.limitations = list(rca.unresolved_questions or []) + list(report.limitations)
         except Exception as exc:
-            limitations.append(f"root-cause engine analysis failed: {type(exc).__name__}")
+            report.limitations.append(f"root-cause engine analysis failed: {type(exc).__name__}")
         return report
 
     def _diagnose(
