@@ -69,6 +69,8 @@ class P15BenchmarkCaseOutcome(BaseModel):
 
 class P15BenchmarkReport(BaseModel):
     dataset_type: str = "controlled_python_fixtures"
+    benchmark_mode: str = "deterministic_fixture_candidates"
+    sandbox_type: str = "trusted_local_fixture_subprocess"
     total_defect_scenarios: int
     total_negative_controls: int
     first_attempt_success: str
@@ -82,7 +84,7 @@ class P15BenchmarkReport(BaseModel):
     average_duration_ms: float
     median_duration_ms: float
     max_process_rss_bytes: int
-    reproducible: bool = True
+    reproducibility_note: str = "deterministic_fixture_candidates_with_fixed_inputs"
     outcomes: List[P15BenchmarkCaseOutcome] = Field(default_factory=list)
 
 
@@ -299,23 +301,66 @@ def build_p15_benchmark_cases() -> List[P15BenchmarkCase]:
     return cases
 
 
-class _LocalPytestSandbox(Sandbox):
-    """In-process pytest runner for fast deterministic offline benchmark runs."""
+_ALLOWED_FIXTURE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP")
+
+
+class _TrustedFixtureSubprocessRunner(Sandbox):
+    """In-process pytest runner strictly scoped to trusted benchmark fixtures.
+
+    This is NOT a production sandbox and must never execute arbitrary external
+    repositories. It strips all host environment credentials and accurately
+    reports ``network_disabled=False`` (no container network isolation).
+    """
+
+    def __init__(self, allowed_root: Optional[Path] = None, allowed_roots: Optional[List[Path]] = None) -> None:
+        roots = list(allowed_roots or [])
+        if allowed_root is not None:
+            roots.append(allowed_root)
+        self.allowed_roots = [r.resolve() for r in roots]
 
     def is_available(self) -> bool:
         return True
 
     def check_health(self):
-        return True, "ok"
+        return True, "trusted_fixture_runner"
 
     def run(self, request: SandboxRequest) -> SandboxResult:
         import os
         import subprocess
         import sys
 
+        ws_resolved = Path(request.workspace_path).resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        contained = (
+            ws_resolved.parent == temp_root and ws_resolved.name.startswith("forge_p15_base_")
+        )
+        if not contained:
+            for root in self.allowed_roots:
+                try:
+                    ws_resolved.relative_to(root)
+                    contained = True
+                    break
+                except ValueError:
+                    continue
+        if not contained:
+            raise ValueError(
+                "Security error: _TrustedFixtureSubprocessRunner refuses to execute outside allowed fixture root."
+            )
+
         t0 = time.perf_counter()
-        env = dict(os.environ)
-        env.update(request.env_vars or {})
+        # Construct minimal sanitized environment — exclude all tokens/API keys
+        env: Dict[str, str] = {
+            k: os.environ[k]
+            for k in _ALLOWED_FIXTURE_ENV_KEYS
+            if k in os.environ
+        }
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        if request.env_vars:
+            for k, v in request.env_vars.items():
+                if k in {"PYTHONPATH", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE", "PYTEST_DISABLE_PLUGIN_AUTOLOAD"}:
+                    env[k] = v
+
         cmd = list(request.command)
         if cmd and cmd[0] == "pytest":
             cmd = [sys.executable, "-m", "pytest", *cmd[1:]]
@@ -323,7 +368,7 @@ class _LocalPytestSandbox(Sandbox):
             cmd = [sys.executable, *cmd[1:]]
         proc = subprocess.run(
             cmd,
-            cwd=str(request.workspace_path),
+            cwd=str(ws_resolved),
             env=env,
             capture_output=True,
             text=True,
@@ -337,18 +382,26 @@ class _LocalPytestSandbox(Sandbox):
             stdout=proc.stdout,
             stderr=proc.stderr,
             duration_ms=(time.perf_counter() - t0) * 1000.0,
-            isolation_details={"network_disabled": True},
+            isolation_established=False,
+            runtime_metadata={
+                "network_disabled": False,
+                "sandbox_isolated": False,
+                "execution_mode": "trusted_local_fixture_subprocess",
+            },
         )
 
 
 def run_p15_benchmark(sandbox: Optional[Sandbox] = None) -> P15BenchmarkReport:
     """Execute the 13-case P15-M3 benchmark and compute exact denominator metrics."""
-    sbx = sandbox or _LocalPytestSandbox()
     cases = build_p15_benchmark_cases()
     outcomes: List[P15BenchmarkCaseOutcome] = []
 
     with tempfile.TemporaryDirectory(prefix="forge-p15-bench-") as tmp_dir:
-        base_tmp = Path(tmp_dir)
+        from forge.config import get_settings
+
+        base_tmp = Path(tmp_dir).resolve()
+        ws_root = (Path(get_settings().workspace_dir) / "repair_workspaces").resolve()
+        sbx = sandbox or _TrustedFixtureSubprocessRunner(allowed_roots=[base_tmp, ws_root])
         for case in cases:
             case_dir = base_tmp / case.case_id
             repo = case_dir / "repo"
@@ -466,6 +519,12 @@ def run_p15_benchmark(sandbox: Optional[Sandbox] = None) -> P15BenchmarkReport:
     total_attempts = sum(o.attempts_used for o in defects) or 1
 
     return P15BenchmarkReport(
+        benchmark_mode="deterministic_fixture_candidates",
+        sandbox_type=(
+            "trusted_local_fixture_subprocess"
+            if isinstance(sbx, _TrustedFixtureSubprocessRunner)
+            else type(sbx).__name__
+        ),
         total_defect_scenarios=len(defects),
         total_negative_controls=len(controls),
         first_attempt_success=f"{sum(1 for o in defects if o.first_attempt_success)}/{len(defects)}",
@@ -479,6 +538,6 @@ def run_p15_benchmark(sandbox: Optional[Sandbox] = None) -> P15BenchmarkReport:
         average_duration_ms=round(statistics.mean(durations), 2),
         median_duration_ms=round(statistics.median(durations), 2),
         max_process_rss_bytes=max((o.peak_process_rss_bytes for o in defects), default=0),
-        reproducible=True,
+        reproducibility_note="deterministic_fixture_candidates_with_fixed_inputs",
         outcomes=outcomes,
     )

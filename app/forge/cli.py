@@ -678,6 +678,7 @@ def _run_unified_cli(
                     service.persist_root_cause(handoff, report)
                 repair_dossier_payload = None
                 repair_session_payload = None
+                contribution_eligibility_payload = None
                 repair_error = None
                 if report is not None and successful_plan is not None:
                     try:
@@ -701,6 +702,29 @@ def _run_unified_cli(
                         repair_session_payload = repair_session.model_dump(mode="json")
                         if repair_session.final_dossier is not None:
                             repair_dossier_payload = repair_session.final_dossier.model_dump(mode="json")
+                            if (
+                                repair_session.final_dossier.actual_verification_status == "VERIFIED_FIXED"
+                                and not static_only
+                            ):
+                                try:
+                                    from forge.publication.eligibility import ContributionEligibilityService
+
+                                    elig_svc = ContributionEligibilityService(store=store)
+                                    elig = elig_svc.evaluate(
+                                        dossier=repair_session.final_dossier,
+                                        repo_root=Path(path),
+                                        defect_category=chosen.defect_category,
+                                        finding_title=chosen.title,
+                                        finding_description=chosen.description,
+                                        local_only=local_only,
+                                    )
+                                    elig_svc.persist_eligibility(elig)
+                                    contribution_eligibility_payload = elig.model_dump(mode="json")
+                                except Exception as elig_exc:
+                                    contribution_eligibility_payload = {
+                                        "status": "unavailable",
+                                        "reason": redact_secrets(str(elig_exc)),
+                                    }
                     except Exception as repair_exc:
                         repair_error = redact_secrets(str(repair_exc)) or type(repair_exc).__name__
                 p15_results = {
@@ -726,6 +750,7 @@ def _run_unified_cli(
                     "root_cause": report.model_dump(mode="json") if report is not None else None,
                     "repair_session": repair_session_payload,
                     "repair_dossier": repair_dossier_payload,
+                    "contribution_eligibility": contribution_eligibility_payload,
                     "repair_error": repair_error,
                 }
             except Exception as exc:
@@ -5778,6 +5803,73 @@ def p15_resume(
     except Exception as exc:
         message = redact_secrets(str(exc)) or type(exc).__name__
         typer.secho(f"P15 resume failed: {message}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+
+
+@app.command(name="contribution-preflight")
+def contribution_preflight(
+    path: str = typer.Argument(..., help="Local repository path"),
+    run_id: Optional[str] = typer.Option(None, "--run-id", help="Persisted Phase 15 run ID"),
+    local_only: bool = typer.Option(False, "--local-only", help="Do not contact GitHub API"),
+    format: str = typer.Option("json", "--format", "-f"),
+) -> None:
+    """Run read-only GitHub auth, policy, duplicate, and eligibility preflight."""
+    import json as _json
+
+    from forge.publication.eligibility import ContributionEligibilityService
+    from forge.publication.github_preflight import (
+        GitHubAuthInspector,
+        analyze_contribution_policy,
+        resolve_github_repository_identity,
+    )
+    from forge.storage.store import ForgeStore
+    from forge.workflow.p15_repair import P15RepairService
+
+    try:
+        repo_root = Path(path).resolve()
+        store = ForgeStore(db_path=Path(get_settings().db_path))
+        elig_svc = ContributionEligibilityService(store=store)
+
+        if run_id is not None:
+            persisted_elig = elig_svc.load_eligibility(run_id)
+            dossier = P15RepairService(store=store, workspace_root=repo_root).load_repair_dossier(run_id)
+            if dossier is not None:
+                artifact = elig_svc.evaluate(
+                    dossier=dossier,
+                    repo_root=repo_root,
+                    local_only=local_only,
+                )
+                elig_svc.persist_eligibility(artifact)
+                out = artifact.model_dump(mode="json")
+            elif persisted_elig is not None:
+                out = persisted_elig.model_dump(mode="json")
+            else:
+                raise ValueError(f"No repair dossier or eligibility record found for run {run_id}.")
+        else:
+            identity = resolve_github_repository_identity(repo_root)
+            policy = analyze_contribution_policy(repo_root, source_revision=identity.head_sha)
+            auth = GitHubAuthInspector().inspect_auth() if not local_only else None
+            if auth is not None and auth.authenticated:
+                identity = GitHubAuthInspector().inspect_repository(identity)
+            out = {
+                "repository_identity": identity.model_dump(mode="json"),
+                "policy_report": policy.model_dump(mode="json"),
+                "auth_status": auth.model_dump(mode="json") if auth is not None else {"local_only": True},
+            }
+
+        if format == "json":
+            typer.echo(_json.dumps(out, indent=2))
+        else:
+            typer.echo(f"Contribution preflight for {repo_root}")
+            if "decision" in out:
+                typer.echo(f"- decision: {out['decision']}")
+                typer.echo(f"- repository: {out.get('repository_full_name')}")
+            else:
+                typer.echo(f"- repository: {out['repository_identity']['full_name']}")
+                typer.echo(f"- policy: {out['policy_report']['decision']}")
+    except Exception as exc:
+        message = redact_secrets(str(exc)) or type(exc).__name__
+        typer.secho(f"Contribution preflight failed: {message}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from None
 
 

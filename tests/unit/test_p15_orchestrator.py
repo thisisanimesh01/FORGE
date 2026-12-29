@@ -300,9 +300,48 @@ def test_restart_recovery_tamper_detection_and_cancellation(tmp_path: Path) -> N
         reloaded.load_repair_session(handoff.run_id)
 
 
-def test_p15_benchmark_suite_runs_cleanly() -> None:
+def test_p15_benchmark_suite_runs_cleanly(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from forge.benchmarks.p15_repair_benchmark import _TrustedFixtureSubprocessRunner
+
+    # Ensure credentials in host env are never leaked into fixture subprocesses
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret_benchmark_leak_test")
+    monkeypatch.setenv("FORGE_GITHUB_TOKEN", "ghp_secret_forge_leak_test")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_secret_gemini_leak_test")
+
+    runner = _TrustedFixtureSubprocessRunner(allowed_root=tmp_path)
+    ws = tmp_path / "fixture"
+    ws.mkdir()
+    (ws / "check_env.py").write_text(
+        "import os; assert 'GITHUB_TOKEN' not in os.environ; assert 'FORGE_GITHUB_TOKEN' not in os.environ; assert 'GEMINI_API_KEY' not in os.environ\n",
+        encoding="utf-8",
+    )
+    res = runner.run(
+        SandboxRequest(
+            request_id="req_env",
+            run_id="run_env",
+            workspace_path=ws,
+            command=["python", "check_env.py"],
+        )
+    )
+    assert res.exit_code == 0
+    assert res.isolation_established is False
+    assert res.runtime_metadata["network_disabled"] is False
+    assert res.runtime_metadata["sandbox_isolated"] is False
+
+    # Refuse execution outside allowed fixture root
+    with pytest.raises(ValueError, match="refuses to execute outside"):
+        runner.run(
+            SandboxRequest(
+                request_id="req_esc",
+                run_id="run_esc",
+                workspace_path=Path("/tmp"),
+                command=["python", "-c", "pass"],
+            )
+        )
+
     report = run_p15_benchmark()
     assert report.total_defect_scenarios == 10
     assert report.total_negative_controls == 3
     assert report.false_acceptance == "0/13"
     assert report.overall_repair_success == "9/10"
+    assert report.benchmark_mode == "deterministic_fixture_candidates"
