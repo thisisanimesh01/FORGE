@@ -216,6 +216,19 @@ def test_valid_handoff_repair_and_persistence(tmp_path: Path) -> None:
     assert loaded.dossier_id == dossier.dossier_id
     assert loaded.patch_digest == dossier.patch_digest
 
+    # Tampering with persisted dossier content must fail closed on restart
+    conn = restarted_store._conn()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE evidence SET content = replace(content, ?, ?) WHERE run_id = ? AND provenance = ?",
+                (dossier.patch_digest, "f" * 64, handoff.run_id, "forge:p15:repair_dossier"),
+            )
+    finally:
+        conn.close()
+    with pytest.raises(ValueError, match="digest"):
+        restarted_svc.load_repair_dossier(handoff.run_id)
+
 
 def test_reject_non_reproduced_and_snapshot_mismatch(tmp_path: Path) -> None:
     sandbox = _repro_sandbox_for_calc()

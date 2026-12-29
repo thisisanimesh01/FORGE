@@ -1184,8 +1184,15 @@ class P15RepairService:
         reg_class: RegressionClassification,
         rep_results: List[CheckExecutionResult],
     ) -> Tuple[str, Optional[str]]:
-        if base_reg_chk.outcome == CheckOutcome.PASSED:
-            return "REJECTED", "Regression test passed unconditionally on defective baseline."
+        if base_reg_chk.outcome in {CheckOutcome.TIMEOUT, CheckOutcome.CRASH}:
+            return "INCONCLUSIVE", f"Baseline regression check inconclusive ({base_reg_chk.outcome.value})."
+        if base_reg_chk.outcome in {
+            CheckOutcome.PASSED,
+            CheckOutcome.SKIPPED,
+            CheckOutcome.XFAILED,
+            CheckOutcome.XPASSED,
+        }:
+            return "REJECTED", f"Regression test did not fail on defective baseline ({base_reg_chk.outcome.value})."
         if rep_reg_chk.outcome != CheckOutcome.PASSED:
             return "REJECTED", f"Candidate patch failed regression test on patched snapshot ({rep_reg_chk.outcome.value})."
         if reg_class == RegressionClassification.REGRESSION_DETECTED:
@@ -1295,7 +1302,7 @@ class P15RepairService:
         self.store.attach_evidence(dossier_ev)
 
     def load_repair_dossier(self, run_id: str) -> Optional[P15RepairDossier]:
-        """Load the latest persisted P15RepairDossier for a run."""
+        """Load and integrity-verify the latest persisted P15RepairDossier for a run."""
         if self.store is None:
             return None
         records = [
@@ -1305,4 +1312,16 @@ class P15RepairService:
         ]
         if not records:
             return None
-        return P15RepairDossier.model_validate_json(records[-1].content)
+        record = records[-1]
+        dossier = P15RepairDossier.model_validate_json(record.content)
+        if dossier.run_id != run_id or dossier.finding_id != record.finding_id:
+            raise ValueError("Persisted repair dossier run/finding binding mismatch.")
+        if record.details.get("dossier_id") and dossier.dossier_id != record.details.get("dossier_id"):
+            raise ValueError("Persisted repair dossier ID mismatch.")
+        if record.details.get("patch_digest") and dossier.patch_digest != record.details.get("patch_digest"):
+            raise ValueError("Persisted repair dossier patch digest mismatch.")
+        if dossier.candidate_patch is not None:
+            actual_digest = compute_patch_digest(dossier.candidate_patch.unified_diff)
+            if actual_digest != dossier.patch_digest or actual_digest != dossier.candidate_patch.patch_digest:
+                raise ValueError("Persisted candidate patch digest integrity check failed.")
+        return dossier
