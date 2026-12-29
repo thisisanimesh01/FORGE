@@ -519,6 +519,7 @@ def test_reproduce_defect_outcome_reproduced(orchestrator: EngineeringWorkflowOr
         repo_path=repo,
         test_file="tests/test_calc.py",
         test_command="pytest tests/test_calc.py",
+        expected_failure_pattern="AssertionError",
     )
     wf = orchestrator.start_workflow(spec, target_repo=repo, auto_advance=True)
     assert wf.state == EngineeringWorkflowState.REPO_ANALYZED
@@ -644,6 +645,7 @@ def test_reproduce_defect_idempotency_reuse(orchestrator: EngineeringWorkflowOrc
         repo_path=repo,
         test_file="tests/test_calc.py",
         test_command="pytest tests/test_calc.py",
+        expected_failure_pattern="AssertionError",
     )
     wf = orchestrator.start_workflow(spec, target_repo=repo, auto_advance=True)
 
@@ -682,6 +684,7 @@ def test_plan_repair_success(orchestrator: EngineeringWorkflowOrchestrator, test
         repo_path=repo,
         test_file="tests/test_calc.py",
         test_command="pytest tests/test_calc.py",
+        expected_failure_pattern="AssertionError",
     )
     wf = orchestrator.start_workflow(spec, target_repo=repo, auto_advance=True)
 
@@ -707,6 +710,7 @@ def test_plan_repair_rejected_plan_maps_to_repair_failed(orchestrator: Engineeri
         repo_path=repo,
         test_file="tests/test_calc.py",
         test_command="pytest tests/test_calc.py",
+        expected_failure_pattern="AssertionError",
     )
     wf = orchestrator.start_workflow(spec, target_repo=repo, auto_advance=True)
 
@@ -730,6 +734,7 @@ def test_advance_workflow_happy_path(orchestrator: EngineeringWorkflowOrchestrat
         repo_path=repo,
         test_file="tests/test_calc.py",
         test_command="pytest tests/test_calc.py",
+        expected_failure_pattern="AssertionError",
     )
     # Start without auto_advance -> CREATED state
     wf = orchestrator.start_workflow(spec, target_repo=repo, auto_advance=False)
@@ -776,6 +781,7 @@ def test_target_repository_immutability(orchestrator: EngineeringWorkflowOrchest
         repo_path=repo,
         test_file="tests/test_calc.py",
         test_command="pytest tests/test_calc.py",
+        expected_failure_pattern="AssertionError",
     )
     wf = orchestrator.start_workflow(spec, target_repo=repo, auto_advance=True)
 

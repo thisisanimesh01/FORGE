@@ -347,7 +347,7 @@ def resolve_repository_revision(repo_root: Path) -> Tuple[Optional[str], Optiona
     except Exception:
         sha = None
     if sha is not None:
-        return sha, None
+        return sha, compute_content_manifest_digest(repo_root)
     if not repo_root.is_dir():
         raise SelectionHandoffError(f"repository path does not exist: {repo_root}")
     return None, compute_content_manifest_digest(repo_root)
@@ -503,6 +503,8 @@ def verify_selection_handoff(
             raise SelectionHandoffError(f"evidence {evidence_id} run mismatch")
         if evidence.finding_id not in (None, handoff.finding_id):
             raise SelectionHandoffError(f"evidence {evidence_id} linked to another finding")
+        if evidence.provenance != handoff.provider_provenance:
+            raise SelectionHandoffError(f"evidence {evidence_id} provenance mismatch")
     for location in handoff.source_locations:
         content, _lines = verify_source_excerpt(
             repo_root if repo_root is not None else Path(handoff.original_repository_path),
@@ -530,11 +532,16 @@ def verify_selection_handoff(
             raise SelectionHandoffError(
                 f"source excerpt evidence missing or altered for {location.file_path}"
             )
-    if handoff.repository_revision is not None and repo_root is not None:
-        current_sha, _current_digest = resolve_repository_revision(Path(repo_root))
-        current_revision = current_sha if current_sha is not None else _current_digest
-        if current_revision is not None and handoff.repository_revision != current_revision:
+    if repo_root is not None:
+        current_sha, current_digest = resolve_repository_revision(Path(repo_root))
+        current_revision = current_sha if current_sha is not None else current_digest
+        if handoff.repository_revision is None or current_revision != handoff.repository_revision:
             raise SelectionHandoffError(
                 "repository revision mismatch: handoff "
                 f"{handoff.repository_revision} != current {current_revision}"
             )
+        if (
+            handoff.repository_identity.content_manifest_digest is None
+            or handoff.repository_identity.content_manifest_digest != current_digest
+        ):
+            raise SelectionHandoffError("repository content snapshot mismatch")

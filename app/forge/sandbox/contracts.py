@@ -123,6 +123,7 @@ class ReproductionRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     request_id: str = Field(description="Unique deterministic ID for this reproduction request")
+    plan_id: Optional[str] = Field(default=None, description="Corresponding reproduction plan ID")
     finding_id: str = Field(description="Target finding identifier being reproduced")
     target_repo: str = Field(description="Target repository directory or URL")
     commit_sha: Optional[str] = Field(default=None, description="Exact commit revision under test")

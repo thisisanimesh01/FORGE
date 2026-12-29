@@ -664,10 +664,15 @@ def _run_unified_cli(
                 report = None
                 reproduced = [e for e in executions if e.status == "REPRODUCED"]
                 if reproduced:
+                    successful_execution = reproduced[0]
+                    successful_plan = next(
+                        (p for p in plans if p.plan.plan_id == successful_execution.plan_id),
+                        None,
+                    )
                     report = service.analyze_root_cause(
                         handoff,
-                        plans[0] if plans else None,
-                        reproduced[0],
+                        successful_plan,
+                        successful_execution,
                         repo_root=acquired.workspace_path,
                     )
                     service.persist_root_cause(handoff, report)
@@ -5662,10 +5667,15 @@ def p15_resume(
         report = None
         reproduced = [e for e in executions if e.status == "REPRODUCED"]
         if reproduced:
+            successful_execution = reproduced[0]
+            successful_plan = next(
+                (p for p in plans if p.plan.plan_id == successful_execution.plan_id),
+                None,
+            )
             report = service.analyze_root_cause(
                 handoff,
-                plans[0] if plans else None,
-                reproduced[0],
+                successful_plan,
+                successful_execution,
                 repo_root=repo_root,
             )
             service.persist_root_cause(handoff, report)

@@ -110,7 +110,9 @@ class ReproductionCaseManager:
             raise StoreError(f"Finding '{finding_id}' does not exist in store")
 
         rid = run_id or finding.run_id or self.store.create_run(target=target_repo)
-        case_id = generate_case_id(finding_id, target_repo, target_commit_sha)
+        case_id = generate_case_id(
+            finding_id, target_repo, target_commit_sha, contract.plan_id
+        )
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
@@ -192,6 +194,7 @@ class ReproductionCaseManager:
                     EventType.REPRODUCTION_CASE_CREATED,
                     {
                         "case_id": case.case_id,
+                        "plan_id": case.contract.plan_id,
                         "finding_id": case.finding_id,
                         "target_repo": case.target_repo,
                         "target_commit_sha": case.target_commit_sha,
@@ -511,6 +514,7 @@ class ReproductionCaseManager:
                     finding_id=case.finding_id,
                     details={
                         "case_id": case.case_id,
+                        "plan_id": case.contract.plan_id,
                         "attempt_id": attempt_id,
                         "attempt_number": attempt_number,
                         "outcome": attempt_classification.outcome.value,
