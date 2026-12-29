@@ -728,7 +728,7 @@ class ReproductionCaseManager:
             matched_patterns=res.matched_patterns,
             evidence_id=evidence_id,
             isolation_details=res.isolation_details,
-            provenance={k: FieldProvenance(v) for k, v in provenance_dict.items() if k in FieldProvenance._value2member_map_},
+            provenance={k: FieldProvenance(v) for k, v in provenance_dict.items() if v in FieldProvenance._value2member_map_},
             diagnostic_message=attempt_classification.explanation,
             cleanup_status=cleanup_status,
             started_at=started_at,
