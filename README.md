@@ -243,6 +243,7 @@ The development roadmap of FORGE is **100% complete**:
   - **P15-M3**: Comprehensive Verification, Controlled Repair Retries (`forge.workflow.p15_orchestrator`), Reproducible Benchmark (`forge.benchmarks.p15_repair_benchmark`), and Phase 15 Acceptance (complete)
 - **Phase 16 (v0.2.0)**:
   - **P16-M1**: Read-Only GitHub Authentication, Repository Identity, Contribution Policy Intelligence, Duplicate Detection, and Verified Contribution Eligibility Gate (`forge contribution-preflight`, complete)
+  - **P16-M2**: Authorized Contribution Planning, Safe Fork Management, Isolated Contribution Workspace, Verified Commit/Push, and Pull Request Generation (`forge contribution-publish`, complete)
 
 ---
 

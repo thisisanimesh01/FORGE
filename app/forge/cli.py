@@ -679,6 +679,8 @@ def _run_unified_cli(
                 repair_dossier_payload = None
                 repair_session_payload = None
                 contribution_eligibility_payload = None
+                contribution_plan_payload = None
+                contribution_session_payload = None
                 repair_error = None
                 if report is not None and successful_plan is not None:
                     try:
@@ -720,6 +722,23 @@ def _run_unified_cli(
                                     )
                                     elig_svc.persist_eligibility(elig)
                                     contribution_eligibility_payload = elig.model_dump(mode="json")
+                                    if elig.decision.value == "ELIGIBLE_FOR_PREPARATION":
+                                        from forge.publication.contribution_orchestrator import ContributionOrchestrator
+                                        from forge.publication.contribution_plan import build_contribution_plan
+
+                                        c_plan = build_contribution_plan(
+                                            eligibility=elig,
+                                            dossier=repair_session.final_dossier,
+                                        )
+                                        c_sess = ContributionOrchestrator(store=store).execute_plan(
+                                            plan=c_plan,
+                                            dossier=repair_session.final_dossier,
+                                            eligibility=elig,
+                                            repo_root=Path(path),
+                                            dry_run=True,
+                                        )
+                                        contribution_plan_payload = c_plan.model_dump(mode="json")
+                                        contribution_session_payload = c_sess.model_dump(mode="json")
                                 except Exception as elig_exc:
                                     contribution_eligibility_payload = {
                                         "status": "unavailable",
@@ -751,6 +770,8 @@ def _run_unified_cli(
                     "repair_session": repair_session_payload,
                     "repair_dossier": repair_dossier_payload,
                     "contribution_eligibility": contribution_eligibility_payload,
+                    "contribution_plan": contribution_plan_payload,
+                    "contribution_session": contribution_session_payload,
                     "repair_error": repair_error,
                 }
             except Exception as exc:
@@ -5870,6 +5891,99 @@ def contribution_preflight(
     except Exception as exc:
         message = redact_secrets(str(exc)) or type(exc).__name__
         typer.secho(f"Contribution preflight failed: {message}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+
+
+@app.command(name="contribution-publish")
+def contribution_publish(
+    path: str = typer.Argument(..., help="Local repository path"),
+    run_id: str = typer.Option(..., "--run-id", help="Persisted Phase 15 run ID"),
+    publish: bool = typer.Option(False, "--publish", help="Execute authorized external publication (default is dry-run)"),
+    scoped_policy_file: Optional[str] = typer.Option(None, "--scoped-policy", help="Path to ScopedContributionPolicy JSON"),
+    approve_plan_digest: Optional[str] = typer.Option(None, "--approve-digest", help="Explicit SHA-256 plan digest approval"),
+    approver: str = typer.Option("operator@local", "--approver", help="Operator identity for explicit approval"),
+    certify_dco: bool = typer.Option(False, "--certify-dco", help="Operator DCO certification"),
+    certify_cla: bool = typer.Option(False, "--certify-cla", help="Operator CLA certification"),
+    draft: bool = typer.Option(False, "--draft", help="Create PR as draft"),
+    format: str = typer.Option("json", "--format", "-f"),
+) -> None:
+    """Prepare (dry-run) or execute an authorized GitHub fork, branch, commit, push, and PR."""
+    from datetime import datetime, timedelta, timezone
+    import json as _json
+    import uuid
+
+    from forge.publication.contribution_orchestrator import ContributionOrchestrator
+    from forge.publication.contribution_plan import (
+        ContributionAuthorization,
+        ScopedContributionPolicy,
+        build_contribution_plan,
+    )
+    from forge.publication.eligibility import ContributionEligibilityService
+    from forge.storage.store import ForgeStore
+    from forge.workflow.p15_repair import P15RepairService
+
+    try:
+        repo_root = Path(path).resolve()
+        store = ForgeStore(db_path=Path(get_settings().db_path))
+        dossier = P15RepairService(store=store, workspace_root=repo_root).load_repair_dossier(run_id)
+        if dossier is None:
+            raise ValueError(f"No repair dossier found for run {run_id}.")
+        elig_svc = ContributionEligibilityService(store=store)
+        elig = elig_svc.evaluate(dossier=dossier, repo_root=repo_root)
+        elig_svc.persist_eligibility(elig)
+
+        orch = ContributionOrchestrator(store=store)
+        existing_sess = orch.load_session(run_id)
+        plan = existing_sess.plan if existing_sess is not None else build_contribution_plan(
+            eligibility=elig,
+            dossier=dossier,
+            draft_pr=draft,
+        )
+
+        auth_obj: Optional[ContributionAuthorization] = None
+        policy_obj: Optional[ScopedContributionPolicy] = None
+        if scoped_policy_file is not None:
+            policy_obj = ScopedContributionPolicy.model_validate_json(
+                Path(scoped_policy_file).read_text(encoding="utf-8")
+            )
+        if approve_plan_digest is not None:
+            if approve_plan_digest != plan.plan_digest:
+                raise ValueError("Provided --approve-digest does not match computed contribution plan digest.")
+            auth_obj = ContributionAuthorization(
+                approval_id=f"cauth_{uuid.uuid4().hex[:12]}",
+                plan_id=plan.plan_id,
+                plan_digest=plan.plan_digest,
+                account_login=plan.account_login,
+                upstream_full_name=plan.upstream_full_name,
+                allowed_operations=set(plan.expected_operations),
+                approver_identity=approver,
+                expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+                operator_dco_certified=certify_dco,
+                operator_cla_certified=certify_cla,
+            )
+
+        session = orch.execute_plan(
+            plan=plan,
+            dossier=dossier,
+            eligibility=elig,
+            repo_root=repo_root,
+            authorization=auth_obj,
+            scoped_policy=policy_obj,
+            dry_run=(not publish),
+            existing_session=existing_sess,
+        )
+        out = session.model_dump(mode="json")
+        if format == "json":
+            typer.echo(_json.dumps(out, indent=2))
+        else:
+            typer.echo(f"Contribution session {session.session_id}: stage={session.stage.value}")
+            if session.commit_sha:
+                typer.echo(f"- commit: {session.commit_sha}")
+            if session.pr_url:
+                typer.echo(f"- PR: {session.pr_url}")
+    except Exception as exc:
+        message = redact_secrets(str(exc)) or type(exc).__name__
+        typer.secho(f"Contribution publish failed: {message}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1) from None
 
 
