@@ -168,7 +168,9 @@ class ReproductionOutcomeClassifier:
     ) -> ReproductionClassification:
         """Classify a single reproduction attempt with full provenance and reason code."""
         case_id = case.case_id if case else attempt.case_id
-        plan_id = plan.plan_id if plan else (case.contract.request_id if case else None)
+        plan_id = plan.plan_id if plan else (
+            (case.contract.plan_id or case.contract.request_id) if case else None
+        )
         evidence_id = attempt.evidence_id
         attempt_id = attempt.attempt_id
         attempt_number = attempt.attempt_number
@@ -409,6 +411,17 @@ class ReproductionOutcomeClassifier:
         # Check for unrelated Python harness/syntax errors in stderr
         combined_output = f"{attempt.stdout_excerpt}\n{attempt.stderr_excerpt}"
         for pat in _UNRELATED_EXCEPTION_PATTERNS:
+            if pat.pattern.startswith("SyntaxError"):
+                command_args = case.contract.command.args if case else []
+                targeted_syntax_failure = (
+                    len(command_args) == 4
+                    and command_args[:3] == ["python", "-m", "py_compile"]
+                    and attempt.exit_code in expected_exit_codes
+                    and bool(expected_patterns)
+                    and all(pattern in attempt.matched_patterns for pattern in expected_patterns)
+                )
+                if targeted_syntax_failure:
+                    continue
             if pat.search(combined_output):
                 # An unrelated syntax/import error occurred
                 match_str = pat.search(combined_output).group(0) # type: ignore[union-attr]
@@ -434,7 +447,26 @@ class ReproductionOutcomeClassifier:
 
         # Case B: Exit code matches expected exit codes AND expected patterns matched.
         exit_code_matches = attempt.exit_code in expected_exit_codes
-        pattern_matches = len(attempt.matched_patterns) > 0
+        pattern_matches = bool(expected_patterns) and all(
+            pattern in attempt.matched_patterns for pattern in expected_patterns
+        )
+
+        if attempt.stdout_truncated or attempt.stderr_truncated:
+            return ReproductionClassification(
+                classification_id=generate_classification_id(case_id, attempt_number),
+                outcome=ClassificationOutcome.INCONCLUSIVE,
+                reason_code=ClassificationReasonCode.EVIDENCE_TRUNCATED_OR_MISSING,
+                explanation="Execution output was truncated, preventing conclusive verification of defect patterns.",
+                classifier_version=self.version,
+                case_id=case_id,
+                plan_id=plan_id,
+                attempt_id=attempt_id,
+                attempt_number=attempt_number,
+                evidence_id=evidence_id,
+                is_reproduced=False,
+                oracle_present=True,
+                oracle_verified=True,
+            )
 
         # If patterns were defined and matched, or exit code matched when patterns were verified:
         if pattern_matches and exit_code_matches:
@@ -462,26 +494,7 @@ class ReproductionOutcomeClassifier:
                 },
             )
 
-        # Case C: Output was truncated such that patterns could not be verified
-        if attempt.stdout_truncated or attempt.stderr_truncated:
-            explanation = "Execution output was truncated, preventing conclusive verification of defect patterns."
-            return ReproductionClassification(
-                classification_id=generate_classification_id(case_id, attempt_number),
-                outcome=ClassificationOutcome.INCONCLUSIVE,
-                reason_code=ClassificationReasonCode.EVIDENCE_TRUNCATED_OR_MISSING,
-                explanation=explanation,
-                classifier_version=self.version,
-                case_id=case_id,
-                plan_id=plan_id,
-                attempt_id=attempt_id,
-                attempt_number=attempt_number,
-                evidence_id=evidence_id,
-                is_reproduced=False,
-                oracle_present=True,
-                oracle_verified=True,
-            )
-
-        # Case D: Process exited non-zero, but NO expected patterns matched.
+        # Case C: Process exited non-zero, but NO expected patterns matched.
         # "Never infer reproduction from a nonzero exit code or generic error message alone."
         if not pattern_matches and expected_patterns:
             explanation = (
@@ -506,7 +519,7 @@ class ReproductionOutcomeClassifier:
             )
 
 
-        # Case E: Generic non-zero exit with no expected patterns defined
+        # Case D: Generic non-zero exit with no expected patterns defined
         if attempt.exit_code != 0:
             explanation = (
                 f"Process exited with code {attempt.exit_code}, but no specific output pattern was defined. "
@@ -553,7 +566,7 @@ class ReproductionOutcomeClassifier:
     ) -> ReproductionClassification:
         """Classify aggregate case outcome across multi-attempt history, detecting FLAKY signals."""
         case_id = case.case_id
-        plan_id = plan.plan_id if plan else case.contract.request_id
+        plan_id = plan.plan_id if plan else (case.contract.plan_id or case.contract.request_id)
 
         if not attempts:
             return ReproductionClassification(

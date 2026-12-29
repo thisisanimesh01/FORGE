@@ -111,10 +111,17 @@ class ReproductionCase(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
-def generate_case_id(finding_id: str, target_repo: str, commit_sha: str) -> str:
+def generate_case_id(
+    finding_id: str,
+    target_repo: str,
+    commit_sha: str,
+    plan_id: Optional[str] = None,
+) -> str:
     """Compute a deterministic, stable case ID from finding ID, target, and commit SHA."""
     norm_repo = str(Path(target_repo).resolve().as_posix() if Path(target_repo).exists() else target_repo.strip())
     raw = f"{finding_id}::{norm_repo}::{commit_sha.strip()}"
+    if plan_id is not None:
+        raw = f"{raw}::{plan_id}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
     safe_fid = finding_id.replace(":", "_").replace("/", "_")
     return f"case_{safe_fid}_{digest}"
