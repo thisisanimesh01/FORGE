@@ -398,6 +398,68 @@ def test_end_to_end_simulated_workflow_with_contribution_prep(tmp_path, monkeypa
     assert "[4/5] Running reproduction, root-cause, and repair verification..." in res.output
     assert "[5/5] Checking contribution preparation and authorization..." in res.output
     assert "Verification status: VERIFIED_FIXED" in res.output
+    assert "overall=VERIFIED" in res.output
     assert "Contribution eligibility: ELIGIBLE_FOR_PREPARATION" in res.output
     assert "Contribution preparation: stage=PREPARED (dry-run; no external publication)" in res.output
     assert "Authorization: required=yes — pending explicit operator authorization" in res.output
+
+
+def test_status_breakdown_distinguishes_blocked_failed_and_verified():
+    blocked = AnalysisResult(
+        repository_identity={"target": "/tmp/demo"},
+        analysis_mode="static-only",
+        completed=True,
+        run_id="run_b",
+        p15_results={
+            "plans": [{"plan_id": "p1", "strategy": "s", "executable": True, "violations": []}],
+            "executions": [{"plan_id": "p1", "status": "BLOCKED", "reason": "Docker socket permission denied"}],
+        },
+    )
+    b_summary = blocked.to_concise_summary()
+    assert "overall=BLOCKED" in b_summary
+    assert "workflow=blocked" in b_summary
+    assert "completed=True" not in b_summary
+    assert "Execution BLOCKED: Docker socket permission denied" in b_summary
+
+    failed_verif = AnalysisResult(
+        repository_identity={"target": "/tmp/demo"},
+        analysis_mode="model-backed",
+        completed=True,
+        run_id="run_f",
+        p15_results={
+            "plans": [{"plan_id": "p1", "strategy": "s", "executable": True, "violations": []}],
+            "executions": [{"plan_id": "p1", "status": "REPRODUCED"}],
+            "repair_dossier": {
+                "dossier_id": "d1",
+                "actual_verification_status": "REJECTED",
+                "failure_reason": "Regression test failed",
+            },
+        },
+    )
+    f_summary = failed_verif.to_concise_summary()
+    assert "overall=FAILED" in f_summary
+    assert "verification=REJECTED" in f_summary
+    assert "Failure reason: Regression test failed" in f_summary
+
+
+def test_interactive_run_then_resume_roundtrip_and_tamper_rejection(tmp_path):
+    repo = tmp_path / "roundtrip_repo"
+    _write(repo / "broken.py", "def broken(:\n    pass\n")
+
+    interactive = runner.invoke(app, ["inspect-path", str(repo), "--no-llm"], input="1\n")
+    assert interactive.exit_code == 0, interactive.output
+    run_line = [ln for ln in interactive.output.splitlines() if ln.startswith("Resume command:")]
+    assert len(run_line) == 1
+    run_id = run_line[0].split("forge p15-resume ")[1].split(" ")[0]
+
+    resumed = runner.invoke(app, ["inspect-path", str(repo), "--no-llm", "--resume", run_id, "--json"])
+    assert resumed.exit_code == 0, resumed.output
+    data = json.loads(resumed.stdout)
+    assert data["run_id"] == run_id
+    assert data["analysis_mode"] == "static-only"
+
+    # Modifying repo invalidates snapshot and fails closed
+    _write(repo / "broken.py", "def ok():\n    return 1\n")
+    tampered = runner.invoke(app, ["inspect-path", str(repo), "--no-llm", "--resume", run_id])
+    assert tampered.exit_code != 0
+    assert "Cannot resume run" in tampered.output

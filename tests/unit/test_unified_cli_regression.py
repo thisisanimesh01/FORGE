@@ -200,7 +200,10 @@ def test_static_only_operation_exits_zero(tmp_path, monkeypatch):
 def test_authorized_fallback_reports_provider_used_and_degradation(tmp_path, monkeypatch):
     """When primary local provider is unavailable, authorized fallback succeeds and reports degradation."""
     monkeypatch.setenv("FORGE_LLM_PROVIDER", "fake")
+    monkeypatch.setenv("FORGE_LLM_MODEL", "")
+    monkeypatch.setenv("FORGE_PROVIDER_MODELS", "{}")
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("FORGE_OLLAMA_BASE_URL", "http://127.0.0.1:9")
     repo = tmp_path / "repo"
     _write(repo / "mod.py", "def a():\n    pass\n")
     res = runner.invoke(
