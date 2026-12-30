@@ -12,6 +12,7 @@ from forge.repository.acquisition import (
     AcquisitionError,
     acquire_repository,
     cleanup_repository,
+    cleanup_stale_session_workspaces,
 )
 from forge.repository.detector import (
     ProjectIntelligence,

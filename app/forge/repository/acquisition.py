@@ -1,12 +1,15 @@
 """Safe acquisition of remote and local repositories into isolated workspaces."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 import uuid
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Set
 from pydantic import BaseModel, ConfigDict, Field
 
 from forge.config import get_settings, redact_secrets
@@ -32,6 +35,7 @@ class AcquiredRepository(BaseModel):
     target: str
     workspace_path: Path
     base_workspace: Path
+    run_token: Optional[str] = None
     is_temporary: bool = True
     resolved_commit_sha: Optional[str] = None
     target_branch: Optional[str] = None
@@ -119,6 +123,127 @@ def run_git_command(
         raise AcquisitionError(f"Failed to execute git command: {redact_secrets(str(e))}")
 
 
+_ACTIVE_RUN_TOKENS: Set[str] = set()
+_ACTIVE_TOKENS_LOCK = threading.Lock()
+_SESSIONS_DIR_NAME = ".forge_sessions"
+
+
+def _register_session_lease(
+    base_dir: Path,
+    run_token: str,
+    dest_dir: Path,
+    trusted_dir: Optional[Path],
+    target: str,
+) -> Path:
+    """Persist a session-ownership lease for a newly created scratch workspace."""
+    sessions_dir = base_dir / _SESSIONS_DIR_NAME
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    lease_path = sessions_dir / f"{run_token}.json"
+    payload = {
+        "run_token": run_token,
+        "pid": os.getpid(),
+        "created_at": time.time(),
+        "workspace_path": str(dest_dir),
+        "trusted_git_path": str(trusted_dir) if trusted_dir is not None else None,
+        "target": target,
+        "state": "active",
+    }
+    lease_path.write_text(json.dumps(payload), encoding="utf-8")
+    with _ACTIVE_TOKENS_LOCK:
+        _ACTIVE_RUN_TOKENS.add(run_token)
+    return lease_path
+
+
+def _release_session_lease(base_dir: Path, run_token: Optional[str]) -> None:
+    """Remove session-ownership lease after workspace cleanup."""
+    if not run_token:
+        return
+    with _ACTIVE_TOKENS_LOCK:
+        _ACTIVE_RUN_TOKENS.discard(run_token)
+    lease_path = base_dir / _SESSIONS_DIR_NAME / f"{run_token}.json"
+    try:
+        if lease_path.exists() or lease_path.is_symlink():
+            lease_path.unlink()
+    except OSError:
+        pass
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if a process with ``pid`` currently exists."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_stale_session_workspaces(base_dir: Path) -> List[str]:
+    """Clean up orphaned scratch workspaces positively owned by dead FORGE sessions.
+
+    Never touches active concurrent sessions or unrelated files/directories.
+    """
+    resolved_base = base_dir.resolve()
+    sessions_dir = resolved_base / _SESSIONS_DIR_NAME
+    if not sessions_dir.is_dir():
+        return []
+
+    cleaned: List[str] = []
+    current_pid = os.getpid()
+    for lease_file in sorted(sessions_dir.glob("*.json")):
+        try:
+            data = json.loads(lease_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        run_token = data.get("run_token")
+        pid = data.get("pid")
+        if not isinstance(run_token, str) or not run_token:
+            continue
+        with _ACTIVE_TOKENS_LOCK:
+            if run_token in _ACTIVE_RUN_TOKENS:
+                continue
+        if isinstance(pid, int) and pid != current_pid and _is_pid_alive(pid):
+            continue
+
+        ws_raw = data.get("workspace_path")
+        trusted_raw = data.get("trusted_git_path")
+        ws_path = Path(ws_raw) if isinstance(ws_raw, str) and ws_raw else None
+        trusted_path = Path(trusted_raw) if isinstance(trusted_raw, str) and trusted_raw else None
+
+        # Only delete paths contained within resolved_base with expected prefixes
+        safe_targets: List[Path] = []
+        for candidate in (ws_path, trusted_path):
+            if candidate is None:
+                continue
+            try:
+                resolved_cand = candidate.resolve() if not candidate.is_symlink() else candidate
+                rel = resolved_cand.parent.resolve().relative_to(resolved_base) if candidate.is_symlink() else resolved_cand.relative_to(resolved_base)
+                if str(rel) in {".", ""}:
+                    continue
+            except Exception:
+                continue
+            if candidate.name.startswith("repo_") or candidate.name.startswith("trusted_"):
+                safe_targets.append(candidate)
+
+        errors = _cleanup_acquisition_paths(
+            safe_targets[0] if len(safe_targets) > 0 else None,
+            safe_targets[1] if len(safe_targets) > 1 else None,
+        )
+        if not errors:
+            for p in safe_targets:
+                cleaned.append(str(p))
+            _release_session_lease(resolved_base, run_token)
+
+    return cleaned
+
+
 def _cleanup_acquisition_paths(
     dest_dir: Optional[Path] = None,
     trusted_dir: Optional[Path] = None,
@@ -169,6 +294,40 @@ def acquire_repository(
     dest_dir = base_dir / f"repo_{run_token}"
     dest_dir.mkdir(parents=True, exist_ok=False)
     trusted_dir = base_dir / f"trusted_{run_token}.git"
+    _register_session_lease(base_dir, run_token, dest_dir, trusted_dir, target)
+
+    try:
+        return _acquire_repository_impl(
+            target=target,
+            validation=validation,
+            safe_branch=safe_branch,
+            safe_commit=safe_commit,
+            branch=branch,
+            settings=settings,
+            base_dir=base_dir,
+            run_token=run_token,
+            dest_dir=dest_dir,
+            trusted_dir=trusted_dir,
+        )
+    except BaseException:
+        _cleanup_acquisition_paths(dest_dir, trusted_dir)
+        _release_session_lease(base_dir, run_token)
+        raise
+
+
+def _acquire_repository_impl(
+    *,
+    target: str,
+    validation: TargetValidationResult,
+    safe_branch: Optional[str],
+    safe_commit: Optional[str],
+    branch: Optional[str],
+    settings: Any,
+    base_dir: Path,
+    run_token: str,
+    dest_dir: Path,
+    trusted_dir: Path,
+) -> AcquiredRepository:
 
     target_commit = safe_commit
     if not target_commit and safe_branch and re.match(r"^[0-9a-fA-F]{40}$", safe_branch):
@@ -250,6 +409,7 @@ def acquire_repository(
             target=target,
             workspace_path=dest_dir,
             base_workspace=base_dir,
+            run_token=run_token,
             is_temporary=True,
             resolved_commit_sha=upstream_commit_sha,
             target_branch=resolved_branch,
@@ -340,6 +500,7 @@ def acquire_repository(
                 target=target,
                 workspace_path=dest_dir,
                 base_workspace=base_dir,
+                run_token=run_token,
                 is_temporary=True,
                 resolved_commit_sha=upstream_commit_sha,
                 target_branch=resolved_branch,
@@ -398,6 +559,7 @@ def acquire_repository(
                 target=target,
                 workspace_path=dest_dir,
                 base_workspace=base_dir,
+                run_token=run_token,
                 is_temporary=True,
                 resolved_commit_sha=None,
                 target_branch=branch,
@@ -474,3 +636,4 @@ def cleanup_repository(repo: AcquiredRepository, allowed_base: Optional[Path] = 
     if cleanup_errors:
         err_details = "; ".join(cleanup_errors)
         raise AcquisitionError(f"Failed to clean up repository workspace: {err_details}")
+    _release_session_lease(base_dir, repo.run_token)
