@@ -52,6 +52,9 @@ def _format_workflow_and_verification_lines(p15_results: Optional[Dict[str, Any]
     lines.append(
         f"Workflow: plans={len(plans)} | executions={exec_summary} | root_cause={rc_summary}"
     )
+    for e in executions:
+        if e.get("status") in {"BLOCKED", "FAILED", "ERROR"} and e.get("reason"):
+            lines.append(f"  Execution {e.get('status')}: {e['reason']}")
 
     if repair_session is not None:
         attempts = repair_session.get("attempts")
@@ -196,12 +199,102 @@ class AnalysisResult:
     selection_index: Optional[int] = None
     p15_results: Optional[Dict[str, Any]] = None
 
+    def get_status_breakdown(self) -> Dict[str, str]:
+        """Return distinct status labels for analysis, workflow, verification, and overall outcome."""
+        analysis_status = "completed" if self.completed else "failed"
+        if not self.completed:
+            return {
+                "analysis": analysis_status,
+                "workflow": "not_run" if self.p15_results is None else "failed",
+                "verification": "none",
+                "overall": "FAILED",
+            }
+        if self.p15_results is None:
+            return {
+                "analysis": analysis_status,
+                "workflow": "not_run" if self.selected_finding is not None else "not_started",
+                "verification": "none",
+                "overall": "ANALYSIS_COMPLETED",
+            }
+        if self.p15_results.get("error"):
+            return {
+                "analysis": analysis_status,
+                "workflow": "failed",
+                "verification": "none",
+                "overall": "FAILED",
+            }
+
+        dossier = self.p15_results.get("repair_dossier")
+        if dossier is not None:
+            vstatus = dossier.get("actual_verification_status") or "INCONCLUSIVE"
+            if vstatus == "VERIFIED_FIXED":
+                return {
+                    "analysis": analysis_status,
+                    "workflow": "completed",
+                    "verification": vstatus,
+                    "overall": "VERIFIED",
+                }
+            if vstatus in {"BLOCKED", "SANDBOX_UNAVAILABLE"}:
+                return {
+                    "analysis": analysis_status,
+                    "workflow": "blocked",
+                    "verification": vstatus,
+                    "overall": "BLOCKED",
+                }
+            return {
+                "analysis": analysis_status,
+                "workflow": "failed",
+                "verification": vstatus,
+                "overall": "FAILED",
+            }
+
+        if self.p15_results.get("repair_error"):
+            return {
+                "analysis": analysis_status,
+                "workflow": "failed",
+                "verification": "none",
+                "overall": "FAILED",
+            }
+
+        executions = self.p15_results.get("executions") or []
+        statuses = [e.get("status") for e in executions]
+        if any(s == "BLOCKED" for s in statuses) and "REPRODUCED" not in statuses:
+            return {
+                "analysis": analysis_status,
+                "workflow": "blocked",
+                "verification": "none",
+                "overall": "BLOCKED",
+            }
+        if any(s in {"FAILED", "ERROR"} for s in statuses) and "REPRODUCED" not in statuses:
+            return {
+                "analysis": analysis_status,
+                "workflow": "failed",
+                "verification": "none",
+                "overall": "FAILED",
+            }
+        if "REPRODUCED" in statuses:
+            return {
+                "analysis": analysis_status,
+                "workflow": "incomplete",
+                "verification": "none",
+                "overall": "INCOMPLETE",
+            }
+        return {
+            "analysis": analysis_status,
+            "workflow": "not_reproduced",
+            "verification": "none",
+            "overall": "INCOMPLETE",
+        }
+
     def to_concise_summary(self) -> str:
         """Render a concise, scannable terminal summary for interactive CLI use."""
         target = self.repository_identity.get("target") or "unknown"
+        status = self.get_status_breakdown()
         lines = [
-            f"FORGE Summary ({self.run_id or 'unknown'}) — mode={self.analysis_mode}, "
-            f"completed={self.completed}, duration={self.duration_seconds:.2f}s",
+            f"FORGE Summary ({self.run_id or 'unknown'}) — overall={status['overall']}, "
+            f"analysis={status['analysis']}, workflow={status['workflow']}, "
+            f"verification={status['verification']}, mode={self.analysis_mode}, "
+            f"duration={self.duration_seconds:.2f}s",
             f"Files: {self.files_analyzed} analyzed / {self.files_discovered} discovered "
             f"(excluded={self.files_excluded}, skipped={self.files_skipped})",
             f"Findings: {len(self.findings)}"
@@ -235,9 +328,14 @@ class AnalysisResult:
         return "\n".join(lines)
 
     def to_markdown(self) -> str:
-        lines = [f"# Analysis Result: {self.run_id or 'unknown'}", f"**Mode**: {self.analysis_mode}"]
-        lines.append(f"**Completed**: {self.completed}")
-        lines.append(f"**Duration**: {self.duration_seconds:.2f}s")
+        status = self.get_status_breakdown()
+        lines = [
+            f"# Analysis Result: {self.run_id or 'unknown'}",
+            f"**Mode**: {self.analysis_mode}",
+            f"**Overall**: {status['overall']} (analysis={status['analysis']}, workflow={status['workflow']}, verification={status['verification']})",
+            f"**Completed**: {self.completed}",
+            f"**Duration**: {self.duration_seconds:.2f}s",
+        ]
         if self.repository_map is not None:
             lines.append(self.repository_map.render_markdown_summary())
         for w in self.warnings:
@@ -403,6 +501,7 @@ def inspect_path(
             local_only=local_only,
             static_only=static_only,
             cloud=cloud,
+            fallback_order=fallback_list,
             json_output=json_output,
         )
     else:
@@ -1351,18 +1450,26 @@ def _resume_unified_cli(
     local_only: bool = False,
     static_only: bool = False,
     cloud: bool = False,
+    fallback_order: Optional[List[str]] = None,
     json_output: bool = False,
 ) -> AnalysisResult:
     """Resume a persisted selection handoff and workflow from the SQLite store."""
     from forge.config import get_settings
+    from forge.llm.factory import LLMUnavailableError, get_provider
+    from forge.llm.routing import CLOUD_PROVIDERS, resolve_model_for_provider, resolve_provider_route
     from forge.repository import acquire_repository, cleanup_repository, validate_target
     from forge.storage.store import ForgeStore
-    from forge.workflow.p14_selection import load_selection_handoff, verify_selection_handoff
+    from forge.workflow.p14_selection import (
+        compute_content_manifest_digest,
+        load_selection_handoff,
+        verify_selection_handoff,
+    )
     from forge.workflow.p15_orchestrator import P15RepairOrchestrator
     from forge.workflow.p15_repair import P15RepairService
     from forge.workflow.p15_reproduction import P15ReproductionService
 
     start_time = time.time()
+    warnings: List[AnalysisWarning] = []
     validation = validate_target(path, allow_local=True)
     if not validation.is_valid or validation.target_type != "local_directory":
         typer.secho(
@@ -1373,6 +1480,81 @@ def _resume_unified_cli(
         raise typer.Exit(code=1)
 
     settings = get_settings()
+    route = resolve_provider_route(
+        explicit_provider=provider,
+        explicit_model=model,
+        local_only=local_only,
+        static_only=static_only or no_llm,
+        cloud=cloud,
+        fallback_order=fallback_order,
+        settings=settings,
+    )
+    if provider is not None and not route.allowed:
+        warnings.append(
+            AnalysisWarning(
+                message=f"Provider '{provider}' is not authorized under policy: {route.reason or 'blocked'}",
+                level="warning",
+            )
+        )
+
+    use_model = (not no_llm) and (not static_only) and route.allowed
+    resolved_provider = None
+    active_provider_name: Optional[str] = route.provider
+    if use_model:
+        candidates_to_try = [route.provider] if route.provider else []
+        candidates_to_try.extend(
+            _authorized_fallback_candidates(
+                route,
+                explicit_provider=provider,
+                local_only=local_only,
+                cloud=cloud,
+                settings=settings,
+            )
+        )
+        last_exc: Optional[Exception] = None
+        for idx, cand_name in enumerate(candidates_to_try):
+            if not cand_name:
+                continue
+            cand_model = route.model if idx == 0 else resolve_model_for_provider(cand_name, settings=settings)
+            automatic_cloud = cand_name in CLOUD_PROVIDERS and (idx > 0 or not provider)
+            if automatic_cloud and f"{cand_name}={cand_model}" not in getattr(
+                settings, "verified_free_cloud_models", ()
+            ):
+                last_exc = LLMUnavailableError("Automatic cloud selection requires a verified free-only model.")
+                continue
+            try:
+                if automatic_cloud:
+                    cand_provider = get_provider(
+                        provider_name=cand_name, model=cand_model, use_default_cloud_endpoint=True,
+                    )
+                else:
+                    cand_provider = get_provider(provider_name=cand_name, model=cand_model)
+                _verify_provider_model_available(
+                    cand_provider,
+                    settings,
+                    provider_name=cand_name,
+                    model=cand_model,
+                )
+                resolved_provider = cand_provider
+                active_provider_name = cand_name
+                if idx > 0 and route.provider:
+                    warnings.append(
+                        AnalysisWarning(
+                            message=(
+                                f"Degraded execution: primary provider '{route.provider}' unavailable; "
+                                f"used authorized fallback '{cand_name}'"
+                            ),
+                            level="warning",
+                        )
+                    )
+                break
+            except LLMUnavailableError as exc:
+                last_exc = exc
+        if resolved_provider is None:
+            message = redact_secrets(str(last_exc)) if last_exc else "No authorized model provider available"
+            typer.secho(f"LLM model unavailable: {message}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1) from None
+
     store = ForgeStore(db_path=Path(settings.db_path))
     _emit_progress(f"[1/3] Loading and verifying handoff for run {run_id}...", json_output=json_output)
     try:
@@ -1385,9 +1567,8 @@ def _resume_unified_cli(
         )
         raise typer.Exit(code=1) from None
 
-    repo_root = Path(path).resolve()
     try:
-        verify_selection_handoff(store, handoff, repo_root=repo_root)
+        verify_selection_handoff(store, handoff, repo_root=None)
     except Exception as exc:
         typer.secho(
             f"Cannot resume run '{redact_secrets(run_id)}': {redact_secrets(str(exc))}",
@@ -1426,22 +1607,28 @@ def _resume_unified_cli(
         repair_service = P15RepairService(store=store, workspace_root=acquired.workspace_path)
         orchestrator = P15RepairOrchestrator(store=store, workspace_root=acquired.workspace_path)
         persisted_session = orchestrator.load_repair_session(run_id)
-        if (
-            persisted_session is not None
-            and persisted_session.status == "IN_PROGRESS"
-            and persisted_session.remaining_attempts > 0
-            and report is not None
-            and successful_plan is not None
-            and successful_execution is not None
-        ):
-            persisted_session = orchestrator.run_repair_session(
-                handoff,
-                successful_plan,
-                successful_execution,
-                report,
-                acquired.workspace_path,
-                existing_session=persisted_session,
+        repair_error: Optional[str] = None
+        active_provider = resolved_provider if (use_model and resolved_provider is not None) else None
+        active_model = _provider_model_label(active_provider) if active_provider is not None else None
+        if report is not None and successful_plan is not None and successful_execution is not None:
+            should_run = persisted_session is None or (
+                persisted_session.status == "IN_PROGRESS" and persisted_session.remaining_attempts > 0
             )
+            if should_run:
+                try:
+                    persisted_session = orchestrator.run_repair_session(
+                        handoff,
+                        successful_plan,
+                        successful_execution,
+                        report,
+                        acquired.workspace_path,
+                        existing_session=persisted_session,
+                        provider=active_provider,
+                        provider_name=active_provider_name if active_provider is not None else None,
+                        model_name=active_model,
+                    )
+                except Exception as repair_exc:
+                    repair_error = redact_secrets(str(repair_exc)) or type(repair_exc).__name__
         persisted_dossier = (
             persisted_session.final_dossier
             if persisted_session is not None and persisted_session.final_dossier is not None
@@ -1522,18 +1709,21 @@ def _resume_unified_cli(
             "contribution_eligibility": contribution_eligibility_payload,
             "contribution_plan": contribution_plan_payload,
             "contribution_session": contribution_session_payload,
-            "repair_error": None,
+            "repair_error": repair_error,
         }
+        analysis_mode = "model-backed" if (use_model and resolved_provider is not None) else "static-only"
         return AnalysisResult(
             repository_identity={
                 "target": path,
                 "resolved_commit_sha": acquired.resolved_commit_sha,
                 "target_branch": acquired.target_branch,
             },
-            analysis_mode="static-only" if (no_llm or static_only) else "resumed",
+            analysis_mode=analysis_mode,
+            warnings=warnings,
             duration_seconds=time.time() - start_time,
             completed=True,
             run_id=run_id,
+            model_provider=active_model,
             selected_finding={
                 "run_id": run_id,
                 "finding_id": handoff.finding_id,
