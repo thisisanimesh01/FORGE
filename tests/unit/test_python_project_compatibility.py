@@ -123,7 +123,7 @@ def test_local_requirements_and_environment_diagnostics(tmp_path: Path) -> None:
 
 
 def test_invalid_metadata_and_plain_pyproject_do_not_imply_pytest(tmp_path: Path) -> None:
-    write(tmp_path, "pyproject.toml", '[project]\nname = "fixture"\n')
+    write(tmp_path, "pyproject.toml", '[project]\nname = "fixture"\ndescription = "Works without pytest"\n')
     assert detect_environment_spec(tmp_path).test_frameworks == []
     write(tmp_path, "pyproject.toml", "[broken")
     assert detect_repository(tmp_path).python_metadata.limitations == [

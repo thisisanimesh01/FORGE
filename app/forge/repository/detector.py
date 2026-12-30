@@ -291,7 +291,10 @@ def detect_repository(
                         unittest_case = _has_unittest_case(raw_bytes)
                         if unittest_case:
                             test_frameworks.add("unittest")
-                        if _has_test_definitions(raw_bytes) and not unittest_case:
+                        if (
+                            (is_test_file or any(part in _TEST_DIR_NAMES for part in rel_dir.parts))
+                            and _has_test_definitions(raw_bytes) and not unittest_case
+                        ):
                             plain_test_evidence = True
                         if not is_test_file and (unittest_case or _has_test_definitions(raw_bytes)):
                             test_evidence.add(f"test_def:{rel_file_str}")
@@ -334,7 +337,7 @@ def detect_repository(
     metadata = collect_python_metadata(
         root, parsed_configs, config_files, max_file_size=max_file_size_bytes,
     )
-    if "pytest" in frameworks_detected or any(dep.name == "pytest" for dep in metadata.dependencies) or plain_test_evidence:
+    if plain_test_evidence or any(dep.name == "pytest" for dep in metadata.dependencies):
         test_frameworks.add("pytest")
     metadata.test_frameworks = sorted(test_frameworks)
     frameworks_detected.update(test_frameworks)
