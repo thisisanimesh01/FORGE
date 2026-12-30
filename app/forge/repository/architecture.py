@@ -44,6 +44,14 @@ class RepositoryMap(BaseModel):
         if self.intelligence.test_directories:
             lines.append(f"- **Test Dirs**: {', '.join(self.intelligence.test_directories)}")
 
+        metadata = self.intelligence.python_metadata
+        if metadata.requires_python:
+            lines.append(f"- **Declared Python Requirement**: {metadata.requires_python}")
+        if metadata.package_layouts:
+            lines.append(f"- **Python Package Layouts**: {', '.join(metadata.package_layouts)}")
+        if metadata.dependency_managers:
+            lines.append(f"- **Declared Dependency Managers**: {', '.join(metadata.dependency_managers)}")
+
         lines.append("")
         lines.append("## Symbol Index Overview")
         lines.append(f"- Classes: {self.symbol_index.total_classes}")

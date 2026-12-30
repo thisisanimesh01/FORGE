@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from forge.analysis.evidence import create_evidence
+from forge.repository.detector import ProjectIntelligence, detect_repository
 from forge.reproduction.classifier import (
     ClassificationOutcome,
     ReproductionOutcomeClassifier,
@@ -46,6 +47,7 @@ class P15EnvironmentSpec(BaseModel):
     """Detected target environment requirements."""
 
     python_version: Optional[str] = None
+    requires_python: Optional[str] = None
     test_frameworks: List[str] = Field(default_factory=list)
     build_config_files: List[str] = Field(default_factory=list)
     dependency_files: List[str] = Field(default_factory=list)
@@ -53,36 +55,21 @@ class P15EnvironmentSpec(BaseModel):
     requires_docker: bool = True
 
 
-def detect_environment_spec(repo_root: Path) -> P15EnvironmentSpec:
-    """Detect Python requirements and test infrastructure of a repository."""
-    repo_root = Path(repo_root)
-    build_config_files: List[str] = []
-    dependency_files: List[str] = []
-    test_frameworks: List[str] = []
-    python_version: Optional[str] = None
-
-    for name in ("pyproject.toml", "setup.py", "setup.cfg"):
-        if (repo_root / name).is_file():
-            build_config_files.append(name)
-    for name in ("requirements.txt", "requirements-dev.txt", "Pipfile", "poetry.lock", "tox.ini", "pytest.ini", "setup.cfg", "Pipfile.lock", ".python-version"):
-        if (repo_root / name).is_file():
-            dependency_files.append(name)
-            if name == ".python-version":
-                python_version = (repo_root / name).read_text(encoding="utf-8").strip() or None
-    has_pytest_config = any((repo_root / n).is_file() for n in ("pytest.ini", "tox.ini", "pyproject.toml"))
-    has_test_files = any(
-        p.suffix == ".py" and (p.name.startswith("test_") or p.name.endswith("_test"))
-        for p in repo_root.rglob("*.py")
-    )
-    if has_pytest_config or has_test_files:
-        test_frameworks.append("pytest")
+def detect_environment_spec(
+    repo_root: Path, *, intelligence: ProjectIntelligence | None = None,
+) -> P15EnvironmentSpec:
+    """Project declarations for a previously inspected snapshot or a fresh static scan."""
+    intelligence = intelligence if intelligence is not None else detect_repository(repo_root)
+    metadata = intelligence.python_metadata
     return P15EnvironmentSpec(
-        python_version=python_version,
-        test_frameworks=test_frameworks,
-        build_config_files=build_config_files,
-        dependency_files=dependency_files,
-        sandbox_image="python:3.11-slim",
-        requires_docker=True,
+        python_version=metadata.python_version_file,
+        requires_python=metadata.requires_python,
+        test_frameworks=metadata.test_frameworks,
+        build_config_files=[
+            name for name in ("pyproject.toml", "setup.py", "setup.cfg")
+            if name in intelligence.configuration_files
+        ],
+        dependency_files=metadata.dependency_files,
     )
 
 

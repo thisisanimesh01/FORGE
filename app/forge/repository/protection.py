@@ -79,74 +79,33 @@ def is_protected_path(
     Returns:
         True if the path is protected or cannot be safely verified; False otherwise.
     """
-    if path is None:
-        return True
-
-    if isinstance(path, Path):
-        raw_str = str(path)
-        candidate = path
-    else:
-        raw_str = path.strip()
-        candidate = Path(raw_str)
-
-    if not raw_str or not raw_str.strip():
-        return True
-
-    # 1. Lexical check of all path components
-    if _has_protected_part(candidate.parts):
-        return True
-
-    # Resolve base_dir once if provided
-    resolved_base: Optional[Path] = None
-    if base_dir is not None:
-        try:
-            base_path = base_dir if isinstance(base_dir, Path) else Path(base_dir)
-            resolved_base = base_path.resolve(strict=False)
-        except (OSError, RuntimeError):
-            return True
-
-    # Anchor candidate to base_dir if relative and base_dir is supplied
-    if resolved_base is not None and not candidate.is_absolute():
-        candidate_target = resolved_base / candidate
-    else:
-        candidate_target = candidate
-
-    # 2. Check raw symlink target before full resolution if it is a symlink
     try:
-        if os.path.islink(candidate_target):
-            try:
-                link_target = os.readlink(candidate_target)
-                if _has_protected_part(Path(link_target).parts):
-                    return True
-            except (OSError, RuntimeError):
-                # Fail closed on broken / cyclic symlink
-                return True
+        resolved_base = Path(base_dir).resolve(strict=False) if base_dir is not None else None
     except (OSError, RuntimeError):
         return True
-
-    # 3. Full path resolution (checks canonical target for symlinks and traversal)
-    try:
-        resolved = candidate_target.resolve(strict=False)
-    except (OSError, RuntimeError):
-        # Fail closed when a path cannot be resolved safely.
+    candidate = Path(path.strip()) if isinstance(path, str) and path.strip() else path
+    if not isinstance(candidate, Path):
         return True
+    return resolve_unprotected_path(candidate, resolved_base=resolved_base) is None
 
-    # 4. Containment & resolved component check
-    if resolved_base is not None:
-        try:
-            rel_parts = resolved.relative_to(resolved_base).parts
-        except ValueError:
-            # Escaping symlink or path outside base_dir: fail closed
-            return True
-        if _has_protected_part(rel_parts):
-            return True
-        if _has_protected_part(resolved_base.parts):
-            return True
-    else:
-        if _has_protected_part(resolved.parts):
-            return True
 
-    return False
+def resolve_unprotected_path(path: Path, *, resolved_base: Optional[Path] = None) -> Optional[Path]:
+    """Check a path once and return its resolved location when permitted.
+
+    A caller supplying a base must resolve it before starting the traversal.
+    """
+    if _has_protected_part(path.parts):
+        return None
+    candidate = resolved_base / path if resolved_base is not None and not path.is_absolute() else path
+    try:
+        if candidate.is_symlink() and _has_protected_part(Path(os.readlink(candidate)).parts):
+            return None
+        resolved = candidate.resolve(strict=False)
+        if resolved_base is not None:
+            resolved.relative_to(resolved_base)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None if _has_protected_part(resolved.parts) else resolved
 
 
 def filter_unprotected_paths(
