@@ -132,8 +132,8 @@ def test_comprehensive_plan_batching_and_baseline_cache_hit(tmp_path: Path) -> N
     assert repo
     repo_root = tmp_path / "repo"
     (repo_root / "tests").mkdir(exist_ok=True)
-    for i in range(30):
-        (repo_root / "tests" / f"test_batch_{i:02d}.py").write_text(
+    for i in range(130):
+        (repo_root / "tests" / f"test_batch_{i:03d}.py").write_text(
             f"from app import add\ndef test_item_{i}():\n    assert add(1, 2) == 3\n",
             encoding="utf-8",
         )
@@ -165,7 +165,7 @@ def test_comprehensive_plan_batching_and_baseline_cache_hit(tmp_path: Path) -> N
         VerificationPolicy(),
     )
     existing_checks = [c for c in plan.selected_checks if c.check_id.startswith("targeted_batch_")]
-    assert len(existing_checks) == 2  # 30 tests batched into 25 + 5
+    assert len(existing_checks) == 2  # 130 tests batched into 120 + 10
 
     class _StubSandbox:
         def __init__(self) -> None:

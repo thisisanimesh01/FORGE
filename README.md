@@ -247,6 +247,7 @@ The development roadmap of FORGE is **100% complete**:
   - **P16-M3**: Bounded PR CI Monitoring, Failure Diagnosis, Verified Follow-Up Remediation, Maintainer Feedback Intelligence, and Final Review Readiness Gate (`forge contribution-monitor`, complete; target PRs are never auto-merged)
 - **Phase 17 (v0.2.0)**:
   - **P17-M1**: Real-World End-to-End Acceptance & Open-Source Repair Evaluation (`forge.benchmarks.p17_real_world_eval`, validated historical oracles, batched verification, Track A/B separation, model-backed lifecycle CLI, complete)
+  - **P17-M2**: Performance Optimization, Security Hardening & Production Reliability (monotonic session deadlines across restarts, Docker health & verification batching, hardened `baseline_cache`, lifecycle test safety validation, causal oracle checks, complete)
 
 ---
 

@@ -557,11 +557,24 @@ def validate_benchmark_dataset(
             fix_repro = _run_in_docker(fix_dir, spec.docker_image, ["pytest", "tests/test_p17_oracle_repro.py"])
             fix_ho = _run_in_docker(fix_dir, spec.docker_image, ["pytest", "tests/test_p17_oracle_held_out.py"])
 
+            pre_repro_out = f"{pre_repro.get('stdout_tail') or pre_repro.get('stdout', '')}\n{pre_repro.get('stderr_tail') or pre_repro.get('stderr', '')}"
+            pre_ho_out = f"{pre_ho.get('stdout_tail') or pre_ho.get('stdout', '')}\n{pre_ho.get('stderr_tail') or pre_ho.get('stderr', '')}"
+            fix_repro_out = f"{fix_repro.get('stdout_tail') or fix_repro.get('stdout', '')}\n{fix_repro.get('stderr_tail') or fix_repro.get('stderr', '')}"
+            fix_ho_out = f"{fix_ho.get('stdout_tail') or fix_ho.get('stdout', '')}\n{fix_ho.get('stderr_tail') or fix_ho.get('stderr', '')}"
+
             valid = (
                 pre_repro["exit_code"] == 1
                 and pre_ho["exit_code"] == 1
                 and fix_repro["exit_code"] == 0
                 and fix_ho["exit_code"] == 0
+                and "failed" in pre_repro_out.lower()
+                and "failed" in pre_ho_out.lower()
+                and "ModuleNotFoundError" not in pre_repro_out
+                and "ModuleNotFoundError" not in pre_ho_out
+                and "passed" in fix_repro_out.lower()
+                and "passed" in fix_ho_out.lower()
+                and "0 passed" not in fix_repro_out.lower()
+                and "0 passed" not in fix_ho_out.lower()
             )
             entry = {
                 "defect_id": spec.defect_id,
