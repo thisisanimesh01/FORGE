@@ -221,16 +221,8 @@ def _verify_provider_model_available(
 
     effective_provider = (provider_name or getattr(settings, "llm_provider", None) or "fake").lower().strip()
     if isinstance(provider, OpenAICompatibleProvider) and effective_provider == "ollama":
-        effective_model = model or getattr(provider, "model_name", None) or getattr(settings, "llm_model", None)
-        check_settings = settings
-        if hasattr(settings, "model_copy"):
-            check_settings = settings.model_copy(
-                update={
-                    "llm_provider": "ollama", "llm_model": effective_model,
-                    "provider_models": {"ollama": effective_model} if effective_model else {},
-                }
-            )
-        check = check_llm_provider(check_settings)
+        effective_model = model or _provider_model_label(provider)
+        check = check_llm_provider(settings, provider_name="ollama", model=effective_model)
         if not check.is_healthy:
             raise LLMUnavailableError(
                 f"Configured Ollama model is unavailable: {check.message}"
@@ -722,7 +714,12 @@ def _run_unified_cli(
                     "prompt_tokens": model_invocation.get("prompt_tokens", 0),
                     "completion_tokens": model_invocation.get("completion_tokens", 0),
                     "total_tokens": model_invocation.get("total_tokens", 0),
-                    "status": "accepted" if model_invocation["contract_valid"] else "failed",
+                    "execution": model_invocation.get("execution"),
+                    "status": (
+                        "simulated" if model_invocation["contract_valid"] and model_invocation["execution"] == "mock"
+                        else "accepted" if model_invocation["contract_valid"]
+                        else "failed"
+                    ),
                     "error": model_invocation.get("error") or model_invocation.get("parse_error"),
                 })
                 if model_invocation["contract_valid"]:
@@ -745,6 +742,11 @@ def _run_unified_cli(
             model_invocation["retry_count"] = sum(max(0, attempt["request_count"] - 1) for attempt in attempts)
             for token_field in ("prompt_tokens", "completion_tokens", "total_tokens"):
                 model_invocation[token_field] = sum(attempt.get(token_field, 0) for attempt in attempts)
+            model_invocation["simulated"] = model_invocation.get("execution") == "mock"
+            model_invocation["genuine_inference_succeeded"] = (
+                model_invocation.get("execution") == "genuine"
+                and model_invocation["success"] and model_invocation["contract_valid"]
+            )
             model_execution_failed = not model_invocation["contract_valid"]
             if model_execution_failed:
                 message = model_invocation.get("error") or model_invocation.get("parse_error") or "provider failure"
@@ -1072,6 +1074,8 @@ def _run_unified_cli(
                         level="error",
                     )
                 )
+            elif model_invocation is not None and model_invocation.get("simulated"):
+                result.warnings.append(AnalysisWarning(message="Simulated provider response (offline mock)."))
             elif model_invocation is not None and model_invocation.get("success"):
                 result.warnings.append(
                     AnalysisWarning(
@@ -1244,14 +1248,17 @@ def sandbox_doctor() -> None:
 # --- Provider commands ---
 
 @provider_app.command(name="doctor")
-def provider_doctor() -> None:
+def provider_doctor(
+    provider: Optional[str] = typer.Option(None, "--provider", help="Provider to diagnose"),
+    model: Optional[str] = typer.Option(None, "--model", help="Model to diagnose"),
+) -> None:
     """Diagnose LLM provider connectivity, credentials, and local model availability."""
     from forge.diagnostics import check_llm_provider
     from forge.llm.factory import describe_provider, describe_providers
 
     settings = get_settings()
-    info = describe_provider()
-    check = check_llm_provider(settings)
+    info = describe_provider(provider, model=model)
+    check = check_llm_provider(settings, provider_name=provider, model=model)
     provider_info = describe_providers()
 
     typer.echo("FORGE LLM Provider Diagnostics")

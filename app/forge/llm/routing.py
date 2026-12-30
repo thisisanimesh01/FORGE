@@ -40,10 +40,7 @@ def resolve_model_for_provider(
     provider_name: str, explicit_model: Optional[str] = None, *, settings: Optional[Any] = None
 ) -> Optional[str]:
     """Resolve configured model IDs without carrying a primary model into fallback."""
-    return explicit_model or configured_model(
-        provider_name, settings,
-        allow_legacy_model=provider_name == getattr(settings, "llm_provider", None),
-    ) or None
+    return configured_model(provider_name, settings, explicit_model=explicit_model) or None
 
 
 def _cloud_authorized(settings: Optional[Any] = None, cloud_flag: bool = False) -> bool:

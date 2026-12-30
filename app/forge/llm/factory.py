@@ -48,7 +48,7 @@ from forge.llm.provider import LLMProvider, LLMUnavailableError
 #: Default model IDs used when ``FORGE_LLM_MODEL`` is not set.
 _DEFAULT_MODELS: dict[str, str] = {
     "fake": "forge-fake-model",
-    "ollama": "qwen3:4b",
+    "ollama": "qwen3:1.7b",
     "groq": "openai/gpt-oss-20b",
     "gemini": "gemini-2.5-flash",
     "deepseek": "deepseek-flash",
@@ -62,14 +62,18 @@ _DEFAULT_BASE_URLS: dict[str, str] = {
 }
 
 
-def configured_model(
-    provider: str, settings: object, *, allow_legacy_model: bool = True
-) -> str:
-    """Resolve a provider-specific ID before falling back to legacy configuration."""
+def configured_model(provider: str, settings: object, *, explicit_model: Optional[str] = None) -> str:
+    """Resolve a model without inheriting another provider's legacy override."""
+    provider = provider.strip().lower().replace("-", "_")
+    primary = (getattr(settings, "llm_provider", None) or "fake").strip().lower().replace("-", "_")
     models = getattr(settings, "provider_models", {}) or {}
-    override = (models.get(provider) or "").strip()
-    legacy = (getattr(settings, "llm_model", "") or "").strip() if allow_legacy_model else ""
-    return override or legacy or _DEFAULT_MODELS.get(provider, "")
+    legacy = getattr(settings, "llm_model", "") if provider == primary else ""
+    return (
+        (explicit_model or "").strip()
+        or (models.get(provider) or "").strip()
+        or (legacy or "").strip()
+        or _DEFAULT_MODELS.get(provider, "")
+    )
 
 
 def get_provider(
@@ -87,8 +91,9 @@ def get_provider(
 
     Model selection order:
     1. ``model`` argument (from CLI ``--model`` flag).
-    2. ``FORGE_LLM_MODEL`` environment variable.
-    3. Provider-specific default from ``_DEFAULT_MODELS``.
+    2. Provider-specific override in ``FORGE_PROVIDER_MODELS``.
+    3. ``FORGE_LLM_MODEL`` for the configured primary provider.
+    4. Provider default.
 
     Args:
         provider_name: Override provider key (case-insensitive).
@@ -108,7 +113,7 @@ def get_provider(
 
     if use_default_cloud_endpoint and resolved_provider in _DEFAULT_BASE_URLS:
         settings = settings.model_copy(update={"llm_api_base": None})
-    model = model or configured_model(resolved_provider, settings)
+    model = configured_model(resolved_provider, settings, explicit_model=model)
 
     if resolved_provider == "fake":
         resolved_model = model
@@ -255,7 +260,7 @@ def describe_providers() -> Dict[str, dict]:
     return result
 
 
-def describe_provider(provider_name: Optional[str] = None) -> dict:
+def describe_provider(provider_name: Optional[str] = None, *, model: Optional[str] = None) -> dict:
     """Return a sanitized description of the current provider configuration.
 
     Credentials are never included in the output.
@@ -275,7 +280,7 @@ def describe_provider(provider_name: Optional[str] = None) -> dict:
     if resolved == "fake":
         return {
             "provider": "fake",
-            "model": configured_model("fake", settings),
+            "model": configured_model(resolved, settings, explicit_model=model),
             "api_base": "N/A (offline mock)",
             "credentials_configured": True,
             "requires_network": False,
@@ -285,7 +290,7 @@ def describe_provider(provider_name: Optional[str] = None) -> dict:
         base = getattr(settings, "ollama_base_url", None) or os.environ.get("OLLAMA_BASE_URL") or settings.llm_api_base or "http://localhost:11434"
         return {
             "provider": "ollama",
-            "model": configured_model("ollama", settings),
+            "model": configured_model(resolved, settings, explicit_model=model),
             "api_base": base,
             "credentials_configured": True,  # No key required for local Ollama
             "requires_network": False,        # Local by default
@@ -301,7 +306,7 @@ def describe_provider(provider_name: Optional[str] = None) -> dict:
 
     return {
         "provider": resolved,
-        "model": configured_model(resolved, settings),
+        "model": configured_model(resolved, settings, explicit_model=model),
         "api_base": base,
         "credentials_configured": key_set,
         "requires_network": True,

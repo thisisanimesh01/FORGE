@@ -151,6 +151,11 @@ def test_invalid_model_json_fallback_obeys_request_limit(
     if limit == 2:
         assert model["degraded"] is True
         assert model["provider_used"] == "fake"
+        assert model["execution"] == "mock"
+        assert model["simulated"] is True
+        assert model["genuine_inference_succeeded"] is False
+        assert model["attempts"][1]["status"] == "simulated"
+        assert "Simulated provider response" in result.stdout
         assert model["attempts"][1]["request_count"] == 0
 
 
@@ -183,3 +188,36 @@ def test_cloud_fallback_does_not_reuse_primary_endpoint(monkeypatch) -> None:
     monkeypatch.setattr("forge.config.get_settings", lambda: settings)
     provider = get_provider("gemini", model="fixture", use_default_cloud_endpoint=True)
     assert provider.api_base == "https://generativelanguage.googleapis.com/v1beta/openai"
+
+
+@pytest.mark.parametrize(
+    "primary, overrides, explicit, expected",
+    [
+        ("groq", {"groq": "specific-id"}, "explicit-id", "explicit-id"),
+        ("groq", {"groq": "specific-id"}, None, "specific-id"),
+        (" GROQ ", {}, None, "legacy-id"),
+        ("ollama", {}, None, "openai/gpt-oss-20b"),
+    ],
+)
+def test_model_resolution_precedence_across_entry_points(
+    monkeypatch, primary, overrides, explicit, expected,
+) -> None:
+    from forge.diagnostics import check_llm_provider
+    from forge.llm.factory import describe_provider
+
+    settings = ForgeSettings(
+        _env_file=None, llm_provider=primary, llm_model="legacy-id",
+        provider_models=overrides, groq_api_key="fixture-credential",
+    )
+    monkeypatch.setattr("forge.config.get_settings", lambda: settings)
+    monkeypatch.setattr("forge.llm.openai.get_settings", lambda: settings)
+    route = resolve_provider_route(
+        explicit_provider="groq", explicit_model=explicit, cloud=True, settings=settings,
+    )
+    assert route.model == expected
+    assert get_provider("groq", model=explicit).model == expected
+    assert describe_provider("groq", model=explicit)["model"] == expected
+    assert check_llm_provider(settings, provider_name="groq", model=explicit).details["model"] == expected
+    assert OpenAICompatibleProvider(
+        api_base="https://api.groq.com/openai/v1", model=explicit
+    ).model == expected

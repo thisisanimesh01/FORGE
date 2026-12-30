@@ -254,9 +254,25 @@ class OpenAICompatibleProvider:
         import threading
         settings = get_settings()
         self.api_key = api_key if api_key is not None else ""
-        self.model = model or settings.llm_model
         raw_base = api_base or settings.llm_api_base or ""
         self.api_base = raw_base.rstrip("/")
+        if model and model.strip():
+            self.model = model.strip()
+        else:
+            from forge.llm.factory import _DEFAULT_BASE_URLS, configured_model
+
+            primary = settings.llm_provider or "fake"
+            provider_name = next(
+                (name for name, url in _DEFAULT_BASE_URLS.items() if url == self.api_base), None
+            )
+            ollama_base = (getattr(settings, "ollama_base_url", None) or "http://localhost:11434").rstrip("/").removesuffix("/v1")
+            if self.api_base in (ollama_base, f"{ollama_base}/v1"):
+                provider_name = "ollama"
+            if provider_name is None and (
+                not api_base or self.api_base == (settings.llm_api_base or "").rstrip("/")
+            ):
+                provider_name = primary
+            self.model = configured_model(provider_name, settings) if provider_name else ""
         self.timeout_seconds = timeout_seconds if timeout_seconds is not None else getattr(settings, "llm_timeout_seconds", 60.0)
         self.max_retries = max(0, max_retries)
         self.retry_backoff_seconds = (

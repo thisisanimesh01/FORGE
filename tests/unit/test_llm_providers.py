@@ -219,7 +219,7 @@ class TestProviderModelDefaults:
         """Ollama supports qwen2.5-coder:1.5b via model argument or env variable."""
         provider = get_provider(provider_name="ollama", model="qwen2.5-coder:1.5b")
         assert provider.model == "qwen2.5-coder:1.5b"
-        with _env(FORGE_LLM_MODEL="qwen2.5-coder:1.5b"):
+        with _env(FORGE_LLM_PROVIDER="ollama", FORGE_LLM_MODEL="qwen2.5-coder:1.5b"):
             provider2 = get_provider(provider_name="ollama")
         assert provider2.model == "qwen2.5-coder:1.5b"
 
@@ -245,7 +245,7 @@ class TestProviderModelDefaults:
 
     def test_env_model_used_when_no_override(self):
         """FORGE_LLM_MODEL env var is used when model argument is absent."""
-        with _env(FORGE_LLM_MODEL="llama3.2", OLLAMA_BASE_URL="http://localhost:11434"):
+        with _env(FORGE_LLM_PROVIDER="ollama", FORGE_LLM_MODEL="llama3.2", OLLAMA_BASE_URL="http://localhost:11434"):
             provider = get_provider(provider_name="ollama")
         assert provider.model == "llama3.2"
 

@@ -103,3 +103,10 @@ provider and model, observed HTTP request count and reported tokens.
 Catalog and connectivity probes are outside the completion request count.
 The credential importer loads allowlisted values into its own process
 and leaves the source file intact.
+
+The lightweight Ollama default is `qwen3:1.7b`. It answered all four
+developer-owned arithmetic and Python fixtures correctly in both prior runs.
+Complex repair accuracy remains unverified. Explicit model selection, the
+provider-specific override and the matching primary provider's legacy setting
+all take precedence. The CLI labels fake responses as simulated, with
+`genuine_inference_succeeded: false`.

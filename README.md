@@ -101,7 +101,7 @@ ollama serve
 # Lightweight (8 GB unified memory, 1.4–1.9 GB):
 ollama pull qwen2.5:3b   # or qwen3:1.7b
 # Standard (8 GB M1 with headroom, 2.5 GB):
-ollama pull qwen3:4b
+ollama pull qwen3:1.7b
 # Higher-Resource (16 GB+ RAM):
 ollama pull qwen2.5-coder:7b
 ```
