@@ -169,11 +169,27 @@ def select_finding_interactively(
 ) -> Optional[int]:
     """Prompt for a numbered selection.
 
-    Returns the 0-based index, or None on empty input / cancellation.
-    Invalid input re-prompts; EOF/Ctrl+C cancel.
+    Displays prioritized findings with severity and confidence.
+    Supports selection (1..N), cancellation (empty input, 'q'/'quit'/'cancel',
+    EOF/Ctrl+C), and restart ('r'/'restart' to re-display the list).
+    Returns the 0-based index, or None on cancellation.
     """
     if not entries:
         return None
+
+    def _display_entries() -> None:
+        print(f"Prioritized findings ({len(entries)}):")
+        for idx, entry in enumerate(entries, start=1):
+            severity = entry.get("severity") or "unknown"
+            confidence = entry.get("confidence") or "unknown"
+            title = entry.get("title") or "Untitled finding"
+            classification = entry.get("evidence_classification") or "unknown"
+            location = entry.get("source_location")
+            loc_part = f" ({location})" if location else ""
+            print(
+                f"  {idx}. [{severity} | confidence: {confidence}] "
+                f"{title}{loc_part} — {classification}"
+            )
 
     def _readline() -> Optional[str]:
         try:
@@ -184,16 +200,28 @@ def select_finding_interactively(
             return None
         return line.strip()
 
-    for idx, entry in enumerate(entries, start=1):
-        print(f"{idx}. [{entry.get('severity')}] {entry.get('title')} — {entry.get('evidence_classification')}")
+    _display_entries()
     while True:
+        print(
+            f"Select finding [1-{len(entries)}] (Enter/q to cancel, r to restart): ",
+            end="",
+            flush=True,
+        )
         raw = _readline()
-        if raw is None or raw == "":
+        if raw is None or raw == "" or raw.lower() in {"q", "quit", "cancel", "exit"}:
+            print("Selection cancelled.")
             return None
+        if raw.lower() in {"r", "restart"}:
+            print("Restarting finding selection...")
+            _display_entries()
+            continue
         try:
             n = int(raw)
         except ValueError:
-            print("Invalid selection: please enter a number.")
+            print(
+                f"Invalid selection: please enter a number (1-{len(entries)}), "
+                "'r' to restart, or Enter/'q' to cancel."
+            )
             continue
         if 1 <= n <= len(entries):
             return n - 1

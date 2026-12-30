@@ -147,12 +147,14 @@ The exact command `forge <path>` runs the full evidence-driven workflow: reposit
 forge ~/Desktop/repository
 ```
 
-Available flags on `forge inspect-path <path>`:
+Available flags on `forge inspect-path <path>` (and `forge <path>`):
 - `--no-llm` / `--static-only`: static-only analysis; no LLM provider is contacted.
 - `--provider`, `--model`: explicit provider/model selection.
 - `--local-only`: restrict model execution to local providers (ollama/fake).
 - `--cloud`: explicitly authorize cloud provider usage for a selected provider.
 - `--fallback-order a,b`: operator-configured fallback ordering.
+- `--detailed` / `--verbose` / `-v`: display the full architecture, symbol, and diagnostic Markdown report instead of the concise interactive summary.
+- `--resume <run_id>`: resume a persisted selection handoff and workflow from the local store without re-running discovery.
 - `--json`: emit the analysis result as JSON without interactive prompts.
 
 Behavior guarantees:
