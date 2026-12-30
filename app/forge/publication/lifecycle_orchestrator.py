@@ -895,46 +895,65 @@ class ContributionLifecycleOrchestrator:
                 staged_files.append(et_rel)
                 test_files_to_run.append(et_rel)
 
-            # Verify in sandbox: compilation + original defect remains fixed + new tests pass
+            # Verify in sandbox: comprehensive verification plan against exact final tree
             healthy, h_msg = self.sandbox.check_health()
             if not healthy:
                 return False, None, f"Sandbox unavailable for follow-up verification: {h_msg}"
-            py_files = sorted(f for f in set(staged_files) if f.endswith(".py"))
-            if py_files:
-                comp_chk = SelectedCheck(
-                    check_id="followup_compile",
-                    category=TestScopeCategory.REGRESSION,
-                    command=["python", "-m", "py_compile", *py_files],
-                    target_files=py_files,
-                    is_required=True,
-                    rationale="Compile modified and added Python files.",
+            from types import SimpleNamespace
+            from forge.workflow.p15_orchestrator import build_comprehensive_verification_plan
+            from forge.workflow.p15_repair import P15RegressionTestArtifact
+
+            affected_for_plan = sorted(set(f for f in (dossier.candidate_patch.affected_files if dossier.candidate_patch else []) if f))
+            if not affected_for_plan:
+                affected_for_plan = sorted(f for f in set(staged_files) if f.endswith(".py"))
+            reg_art = dossier.regression_test_artifacts
+            if reg_art is None and test_files_to_run:
+                reg_art = P15RegressionTestArtifact(
+                    test_file=test_files_to_run[0],
+                    test_names=[],
+                    test_code="",
                 )
-                comp_res = self.sandbox.execute_check(
-                    check=comp_chk,
-                    workspace_path=ws_dir,
+            if reg_art is not None:
+                comp_plan = build_comprehensive_verification_plan(
+                    handoff=SimpleNamespace(finding_id=dossier.finding_id, affected_files=affected_for_plan),  # type: ignore[arg-type]
+                    regression_test=reg_art,
+                    repo_root=ws_dir,
                     policy=VerificationPolicy(),
-                    run_id=f"followup_compile_{session.lifecycle_id}",
                 )
-                if comp_res.exit_code != 0:
-                    return False, None, "Follow-up Python compilation check failed."
-            if test_files_to_run:
-                chk = SelectedCheck(
-                    check_id="followup_verify",
-                    category=TestScopeCategory.REGRESSION,
-                    command=["pytest", "-q", "--tb=short", "-p", "no:cacheprovider", *sorted(set(test_files_to_run))],
-                    target_files=sorted(set(staged_files)),
-                    is_required=True,
-                    rationale="Verify follow-up fix and preserve original defect repair.",
-                )
+                checks_to_run = list(comp_plan.selected_checks)
+            else:
+                checks_to_run = []
+
+            if candidate.extra_test_file and candidate.extra_test_code:
+                et_rel_chk = candidate.extra_test_file.strip()
+                if not any(et_rel_chk in c.command for c in checks_to_run):
+                    checks_to_run.append(
+                        SelectedCheck(
+                            check_id="followup_extra_test",
+                            category=TestScopeCategory.REGRESSION,
+                            command=["pytest", "-q", "--tb=short", "-p", "no:cacheprovider", et_rel_chk],
+                            target_files=sorted(set(staged_files)),
+                            is_required=True,
+                            rationale="Verify validated model-generated follow-up test.",
+                        )
+                    )
+            if not checks_to_run:
+                return False, None, "Follow-up comprehensive verification plan produced no checks."
+
+            executed_ids: List[str] = []
+            for chk in checks_to_run:
                 sbx_res = self.sandbox.execute_check(
                     check=chk,
                     workspace_path=ws_dir,
                     policy=VerificationPolicy(),
-                    run_id=f"followup_{session.lifecycle_id}",
+                    run_id=f"followup_{session.lifecycle_id}_{chk.check_id}",
                 )
                 parsed = PytestResultParser.parse_result(check=chk, sandbox_res=sbx_res)
-                if parsed.outcome != CheckOutcome.PASSED:
-                    return False, None, f"Follow-up sandbox verification failed ({parsed.outcome.value})."
+                executed_ids.append(parsed.check_id)
+                if chk.is_required and parsed.outcome != CheckOutcome.PASSED:
+                    return False, None, f"Follow-up required check '{chk.check_id}' failed ({parsed.outcome.value})."
+            if executed_ids != [c.check_id for c in checks_to_run]:
+                return False, None, "Follow-up verification check IDs mismatch."
 
             staged_unique = sorted(set(staged_files))
             _run_git(ws_dir, ["add", "--", *staged_unique])

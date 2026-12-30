@@ -445,6 +445,12 @@ class P15RepairOrchestrator:
             model_test_code: Optional[str] = None
             try:
                 m_t0 = time.perf_counter()
+                remaining_for_model = session_deadline - time.monotonic()
+                if provider is not None and custom_diff is None and remaining_for_model <= 0:
+                    session.status = "TIMEOUT"
+                    session.termination_reason = "Total repair session timeout budget exceeded before model generation."
+                    break
+                effective_model_timeout = min(self.budget.model_timeout_seconds, max(0.05, remaining_for_model))
                 if custom_diff is None and provider is not None and feedback:
                     patch, patch_rec, model_test_code = self._generate_with_feedback(
                         handoff=handoff,
@@ -455,6 +461,8 @@ class P15RepairOrchestrator:
                         provider_name=provider_name,
                         model_name=model_name,
                         feedback=feedback,
+                        timeout_seconds=effective_model_timeout,
+                        deadline_monotonic=session_deadline,
                     )
                 else:
                     patch, patch_rec, model_test_code = self.repair_service.generate_candidate_patch(
@@ -467,6 +475,8 @@ class P15RepairOrchestrator:
                         model_name=model_name,
                         custom_diff=custom_diff,
                         patch_provenance=patch_provenance,
+                        timeout_seconds=effective_model_timeout,
+                        deadline_monotonic=session_deadline,
                     )
                 if provider is not None and custom_diff is None:
                     session.request_count += 1
@@ -495,7 +505,7 @@ class P15RepairOrchestrator:
                 session.attempts.append(rec)
                 session.remaining_attempts -= 1
                 if cause == P15FailureCause.PROVIDER_TIMEOUT:
-                    session.status = "BLOCKED"
+                    session.status = "TIMEOUT" if time.monotonic() >= session_deadline else "BLOCKED"
                     session.termination_reason = rec.failure_reason
                     break
                 self.persist_repair_session(handoff, session)
@@ -692,6 +702,8 @@ class P15RepairOrchestrator:
         provider_name: Optional[str],
         model_name: Optional[str],
         feedback: str,
+        timeout_seconds: Optional[float] = None,
+        deadline_monotonic: Optional[float] = None,
     ) -> Tuple[RepairPatch, P15CandidatePatchRecord, Optional[str]]:
         """Invoke provider with sanitized failure feedback from previous attempt."""
         augmented_rc = root_cause.model_copy(
@@ -707,6 +719,8 @@ class P15RepairOrchestrator:
             provider=provider,
             provider_name=provider_name,
             model_name=model_name,
+            timeout_seconds=timeout_seconds,
+            deadline_monotonic=deadline_monotonic,
         )
 
     def persist_repair_session(self, handoff: SelectionHandoff, session: P15RepairSession) -> None:
