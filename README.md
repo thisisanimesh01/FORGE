@@ -135,6 +135,11 @@ Inspect an untrusted repository's architecture, dependencies, and symbols in rea
 forge inspect https://github.com/example/repo.git --branch main
 ```
 
+Use `forge inspect ./project --check-local-environment` to compare declared
+Python requirements, dependencies, and detected test tools with the
+interpreter running FORGE. The check reads metadata without running setup
+or test commands.
+
 ### Unified Repository Analysis and Interactive Selection (Phase 14)
 The exact command `forge <path>` runs the full evidence-driven workflow: repository acquisition, repository intelligence, bounded defect discovery, evidence validation, prioritization, numbered finding display, operator selection, and persistence of the selected finding. The workflow stops before any repair execution.
 

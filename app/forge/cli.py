@@ -1789,6 +1789,9 @@ def inspect(
     target: str = typer.Argument(..., help="Git HTTPS repository URL or authorized local directory"),
     branch: Optional[str] = typer.Option(None, "--branch", "-b", help="Target git branch to inspect"),
     no_llm: bool = typer.Option(False, "--no-llm", help="Run in offline static inspection mode only"),
+    check_local_environment: bool = typer.Option(
+        False, "--check-local-environment", help="Compare Python declarations to the running FORGE interpreter"
+    ),
 ) -> None:
     """Safely acquire and audit a target repository."""
     from forge.repository import (
@@ -1827,6 +1830,14 @@ def inspect(
 
         typer.echo("")
         typer.echo(repo_map.render_markdown_summary())
+        if check_local_environment:
+            from forge.repository.python_metadata import diagnose_python_environment
+
+            typer.echo("## Running FORGE interpreter")
+            for diagnostic in diagnose_python_environment(intel.python_metadata):
+                typer.echo(f"- [{diagnostic.status}] {diagnostic.message}")
+            for limitation in intel.python_metadata.limitations:
+                typer.echo(f"- [unverified] {limitation}")
         typer.echo("")
         if no_llm:
             typer.echo("[Audit Mode] Static inspection complete (LLM disabled).")

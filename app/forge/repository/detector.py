@@ -3,13 +3,14 @@
 import configparser
 import os
 import re
-import tomllib
+import stat
+import ast
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 from pydantic import BaseModel, Field
 
-from forge.repository.protection import is_protected_name, is_protected_path
-from forge.repository.validation import assert_contained_path
+from forge.repository.python_metadata import PythonProjectMetadata, collect_python_metadata, parse_project_config
+from forge.repository.protection import is_protected_name, resolve_unprotected_path
 
 
 class ProjectIntelligence(BaseModel):
@@ -27,6 +28,7 @@ class ProjectIntelligence(BaseModel):
     total_python_files: int = 0
     total_lines: int = 0
     file_type_breakdown: Dict[str, int] = Field(default_factory=dict)
+    python_metadata: PythonProjectMetadata = Field(default_factory=PythonProjectMetadata)
 
 
 EXCLUDED_DIRS: Set[str] = {
@@ -71,6 +73,11 @@ CONFIG_FILENAMES: Set[str] = {
     "Pipfile",
     "Pipfile.lock",
     "poetry.lock",
+    "uv.lock",
+    "uv.toml",
+    "pytest.toml",
+    ".pytest.toml",
+    ".python-version",
     ".pylintrc",
     ".flake8",
     "ruff.toml",
@@ -113,56 +120,51 @@ def _parse_testpaths_value(raw_value: str) -> List[str]:
     return [p.strip().strip("\"'") for p in re.split(r"[\s,]+", raw_value) if p.strip()]
 
 
-def _extract_test_config_evidence(filename: str, content: str) -> Tuple[bool, List[str]]:
-    """Inspect a configuration file for pytest/tox/setup.cfg test configuration."""
-    if filename in {"pytest.ini", ".pytest.ini"}:
-        parser = configparser.RawConfigParser()
-        try:
-            parser.read_string(content)
-            for section in ("pytest", "tool:pytest"):
-                if parser.has_section(section) and parser.has_option(section, "testpaths"):
-                    return True, _parse_testpaths_value(parser.get(section, "testpaths"))
-        except Exception:
-            pass
-        return True, []
+def _extract_test_config_evidence(
+    filename: str, parsed: dict | configparser.ConfigParser | None,
+) -> Tuple[bool, List[str]]:
+    """Read pytest test paths from the configuration already parsed by the scan."""
+    if isinstance(parsed, dict):
+        tool = parsed.get("tool")
+        cfg = tool.get("pytest") if isinstance(tool, dict) else None
+        if filename in {"pytest.toml", ".pytest.toml"}:
+            cfg = parsed.get("pytest")
+        if isinstance(cfg, dict):
+            options = cfg.get("ini_options", cfg)
+            paths = options.get("testpaths") if isinstance(options, dict) else None
+            if isinstance(paths, list):
+                return True, [path for path in paths if isinstance(path, str) and path.strip()]
+            return True, _parse_testpaths_value(paths) if isinstance(paths, str) else []
+    if isinstance(parsed, configparser.ConfigParser):
+        for section in ("pytest", "tool:pytest"):
+            if parsed.has_section(section):
+                return True, _parse_testpaths_value(parsed.get(section, "testpaths", fallback=""))
+    return filename in {"pytest.ini", ".pytest.ini"}, []
 
-    if filename == "pyproject.toml":
-        try:
-            data = tomllib.loads(content)
-            tool = data.get("tool")
-            if isinstance(tool, dict):
-                pytest_cfg = tool.get("pytest")
-                if isinstance(pytest_cfg, dict):
-                    ini_opts = pytest_cfg.get("ini_options")
-                    if isinstance(ini_opts, dict):
-                        raw_tp = ini_opts.get("testpaths")
-                        if isinstance(raw_tp, list):
-                            return True, [str(p).strip() for p in raw_tp if str(p).strip()]
-                        if isinstance(raw_tp, str):
-                            return True, _parse_testpaths_value(raw_tp)
-                    return True, []
-        except Exception:
-            pass
-        return False, []
 
-    if filename in {"tox.ini", "setup.cfg"}:
-        parser = configparser.RawConfigParser()
-        try:
-            parser.read_string(content)
-            found = False
-            testpaths: List[str] = []
-            for section in parser.sections():
-                lower_sec = section.strip().lower()
-                if lower_sec in {"pytest", "tool:pytest"} or lower_sec == "testenv" or lower_sec.startswith("testenv:"):
-                    found = True
-                    if parser.has_option(section, "testpaths"):
-                        testpaths.extend(_parse_testpaths_value(parser.get(section, "testpaths")))
-            return found, testpaths
-        except Exception:
-            pass
-        return False, []
-
-    return False, []
+def _has_unittest_case(source: bytes) -> bool:
+    """Recognize unittest.TestCase subclasses, including imported aliases."""
+    if b"unittest" not in source or b"TestCase" not in source:
+        return False
+    try:
+        tree = ast.parse(source)
+    except (ValueError, SyntaxError, RecursionError):
+        return False
+    modules = {
+        alias.asname or alias.name for node in tree.body if isinstance(node, ast.Import)
+        for alias in node.names if alias.name == "unittest"
+    }
+    base_names = {
+        alias.asname or alias.name for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == "unittest" and node.level == 0
+        for alias in node.names if alias.name == "TestCase"
+    }
+    return any(
+        (isinstance(base, ast.Name) and base.id in base_names)
+        or (isinstance(base, ast.Attribute) and base.attr == "TestCase"
+            and isinstance(base.value, ast.Name) and base.value.id in modules)
+        for node in tree.body if isinstance(node, ast.ClassDef) for base in node.bases
+    )
 
 
 def detect_repository(
@@ -179,27 +181,33 @@ def detect_repository(
     entrypoints: List[str] = []
     test_dirs: Set[str] = set()
     dir_has_test_evidence: Set[str] = set()
-    configured_testpaths: List[str] = []
+    configured_testpaths: List[Tuple[Path, str]] = []
+    parsed_configs: dict[str, tuple[str, dict | configparser.ConfigParser | None]] = {}
+    test_frameworks: set[str] = set()
+    src_namespaces: set[str] = set()
+    plain_test_evidence = False
+    root_module = False
     test_evidence: Set[str] = set()
     package_dirs: Set[str] = set()
     instruction_files: List[str] = []
     file_types: Dict[str, int] = {}
-    config_contents_text = ""
+    config_contents: list[str] = []
 
     scanned_count = 0
 
     for dirpath_str, dirnames, filenames in os.walk(root):
         dirpath = Path(dirpath_str)
 
-        # Enforce containment
-        assert_contained_path(dirpath, root)
+        if resolve_unprotected_path(dirpath, resolved_base=root) is None:
+            dirnames.clear()
+            continue
 
         # Prune excluded and protected directories
         dirnames[:] = [
             d for d in dirnames
             if d not in EXCLUDED_DIRS
             and not d.endswith(".egg-info")
-            and not is_protected_path(dirpath / d, base_dir=root)
+            and resolve_unprotected_path(dirpath / d, resolved_base=root) is not None
         ]
 
         rel_dir = dirpath.relative_to(root)
@@ -213,13 +221,8 @@ def detect_repository(
             if is_protected_name(filename):
                 continue
             file_path = dirpath / filename
-            # Prevent following symlinks outside root and check symlink target protection
-            try:
-                resolved_file = assert_contained_path(file_path, root)
-            except Exception:
-                continue
-
-            if is_protected_path(resolved_file, base_dir=root):
+            resolved_file = resolve_unprotected_path(file_path, resolved_base=root)
+            if resolved_file is None:
                 continue
 
             scanned_count += 1
@@ -239,13 +242,27 @@ def detect_repository(
                 config_files.append(rel_file_str)
                 # Read config file to detect framework mentions (size capped)
                 try:
-                    if file_path.stat().st_size <= max_file_size_bytes:
-                        cfg_text = file_path.read_text(encoding="utf-8", errors="ignore")
-                        config_contents_text += "\n" + cfg_text
-                        has_test_cfg, cfg_testpaths = _extract_test_config_evidence(filename, cfg_text)
+                    if filename.endswith(".lock"):
+                        continue
+                    file_stat = resolved_file.stat()
+                    if stat.S_ISREG(file_stat.st_mode) and file_stat.st_size <= max_file_size_bytes:
+                        cfg_text = resolved_file.read_text(encoding="utf-8", errors="ignore")
+                        config_contents.append(cfg_text)
+                        parsed = parse_project_config(filename, cfg_text)
+                        parsed_configs[rel_file_str] = (cfg_text, parsed)
+                        if filename == "tox.ini" and isinstance(parsed, configparser.ConfigParser):
+                            for section in parsed.sections():
+                                if section == "testenv" or section.startswith("testenv:"):
+                                    commands = parsed.get(section, "commands", fallback="")
+                                    if re.search(r"(?m)^\s*(?:python\s+-m\s+)?pytest(?:\s|$)", commands):
+                                        test_frameworks.add("pytest")
+                                    if re.search(r"(?m)^\s*python\s+-m\s+unittest(?:\s|$)", commands):
+                                        test_frameworks.add("unittest")
+                        has_test_cfg, cfg_testpaths = _extract_test_config_evidence(filename, parsed)
                         if has_test_cfg:
                             test_evidence.add(f"config:{rel_file_str}")
-                            configured_testpaths.extend(cfg_testpaths)
+                            test_frameworks.add("pytest")
+                            configured_testpaths.extend((dirpath, p) for p in cfg_testpaths)
                             if rel_dir_str != "." and any(p in _TEST_DIR_NAMES for p in rel_dir.parts):
                                 dir_has_test_evidence.add(rel_dir_str)
                 except Exception:
@@ -254,20 +271,29 @@ def detect_repository(
             # Match Python files
             if filename.endswith(".py"):
                 intel.total_python_files += 1
+                if len(rel_dir.parts) >= 2 and rel_dir.parts[0] == "src" and rel_dir.parts[1].isidentifier():
+                    src_namespaces.add(str(Path(*rel_dir.parts[:2])))
                 if filename in ["main.py", "app.py", "cli.py", "manage.py", "wsgi.py", "__main__.py"]:
                     entrypoints.append(rel_file_str)
                 is_test_file = _is_test_filename(filename)
+                if rel_dir_str == "." and not is_test_file and filename != "setup.py":
+                    root_module = True
                 if is_test_file:
                     test_evidence.add(f"file:{rel_file_str}")
                     dir_has_test_evidence.add(rel_dir_str)
                 # Count lines safely without allocating decoded line lists
                 try:
-                    st_size = file_path.stat().st_size
-                    if st_size <= max_file_size_bytes and st_size > 0:
-                        raw_bytes = file_path.read_bytes()
+                    file_stat = resolved_file.stat()
+                    if stat.S_ISREG(file_stat.st_mode) and 0 < file_stat.st_size <= max_file_size_bytes:
+                        raw_bytes = resolved_file.read_bytes()
                         line_count = raw_bytes.count(b"\n") + (0 if raw_bytes.endswith(b"\n") else 1)
                         intel.total_lines += line_count
-                        if not is_test_file and _has_test_definitions(raw_bytes):
+                        unittest_case = _has_unittest_case(raw_bytes)
+                        if unittest_case:
+                            test_frameworks.add("unittest")
+                        if _has_test_definitions(raw_bytes) and not unittest_case:
+                            plain_test_evidence = True
+                        if not is_test_file and (unittest_case or _has_test_definitions(raw_bytes)):
                             test_evidence.add(f"test_def:{rel_file_str}")
                             dir_has_test_evidence.add(rel_dir_str)
                 except Exception:
@@ -289,22 +315,37 @@ def detect_repository(
                     test_dirs.add(str(Path(*parts[: idx + 1])))
                     break
 
-    for tp in configured_testpaths:
-        tp_path = (root / tp).resolve()
+    for config_dir, tp in configured_testpaths:
+        tp_path = (config_dir / tp).resolve()
         try:
             rel_tp = tp_path.relative_to(root)
         except ValueError:
             continue
-        if tp_path.is_dir() and str(rel_tp) != ".":
+        if tp_path.is_dir() and str(rel_tp) != "." and resolve_unprotected_path(tp_path, resolved_base=root) is not None:
             test_dirs.add(str(rel_tp))
             test_evidence.add(f"testpath:{rel_tp}")
 
     # Analyze framework signatures
-    lower_config = config_contents_text.lower()
+    lower_config = "\n".join(config_contents).lower()
     for framework, signatures in KNOWN_FRAMEWORK_SIGNATURES.items():
         if any(sig in lower_config for sig in signatures):
             frameworks_detected.add(framework)
 
+    metadata = collect_python_metadata(
+        root, parsed_configs, config_files, max_file_size=max_file_size_bytes,
+    )
+    if "pytest" in frameworks_detected or any(dep.name == "pytest" for dep in metadata.dependencies) or plain_test_evidence:
+        test_frameworks.add("pytest")
+    metadata.test_frameworks = sorted(test_frameworks)
+    frameworks_detected.update(test_frameworks)
+    package_dirs.update(src_namespaces)
+    layouts = {
+        "src" if Path(path).parts[0] == "src" else "flat"
+        for path in package_dirs
+        if not any(part in _TEST_DIR_NAMES for part in Path(path).parts)
+    }
+    metadata.package_layouts = sorted(layouts or ({"flat"} if root_module else set()))
+    intel.python_metadata = metadata
     intel.is_python = intel.total_python_files > 0 or "pyproject.toml" in [Path(f).name for f in config_files]
     intel.detected_frameworks = sorted(list(frameworks_detected))
     intel.configuration_files = sorted(config_files)
