@@ -6,7 +6,8 @@ from forge.llm.models import LLMRequest, LLMResponse
 
 class LLMProviderError(Exception):
     """Base error for LLM provider failures."""
-    pass
+
+    transport_attempts: int = 0
 
 
 class LLMAuthenticationError(LLMProviderError):
@@ -16,7 +17,8 @@ class LLMAuthenticationError(LLMProviderError):
 
 class LLMRateLimitError(LLMProviderError):
     """Raised when rate limits or quotas are exceeded."""
-    pass
+
+    retry_after_seconds: float | None = None
 
 
 class LLMContextLengthError(LLMProviderError):

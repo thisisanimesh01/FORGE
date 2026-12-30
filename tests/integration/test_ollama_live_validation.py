@@ -81,3 +81,25 @@ def test_live_ollama_local_inference_completion():
     assert response.content is not None
     assert len(response.content.strip()) > 0
     assert "HELLO_FORGE_DIAGNOSTICS" in response.content
+
+
+def test_live_ollama_structured_arithmetic_and_usage():
+    """A developer-owned fixture exercises the actual JSON-mode transport."""
+    test_model = os.environ.get("FORGE_LLM_MODEL", "qwen2.5-coder:1.5b")
+    provider = get_provider("ollama", model=test_model)
+    response = provider.generate(LLMRequest(
+        messages=[
+            ChatMessage(role=MessageRole.SYSTEM, content='Return only a JSON object with one numeric key "answer".'),
+            ChatMessage(role=MessageRole.USER, content="Calculate (12 * 4) - 5."),
+        ],
+        temperature=0,
+        max_tokens=300,
+        timeout_seconds=40,
+        max_transport_attempts=1,
+        response_format={"type": "json_object"},
+    ))
+    assert json.loads(response.content or "") == {"answer": 43}
+    assert response.transport_attempts == 1
+    assert response.response_format_used == "json_object"
+    assert response.elapsed_seconds is not None
+    assert response.total_tokens == response.prompt_tokens + response.completion_tokens

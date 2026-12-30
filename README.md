@@ -101,7 +101,7 @@ ollama serve
 # Lightweight (8 GB unified memory, 1.4–1.9 GB):
 ollama pull qwen2.5:3b   # or qwen3:1.7b
 # Standard (8 GB M1 with headroom, 2.5 GB):
-ollama pull qwen3:4b
+ollama pull qwen3:1.7b
 # Higher-Resource (16 GB+ RAM):
 ollama pull qwen2.5-coder:7b
 ```
@@ -159,6 +159,13 @@ Behavior guarantees:
 ```bash
 forge provider import-credentials [--source /path/to/.env]
 ```
+
+Set `FORGE_PROVIDER_MODELS` to a JSON object keyed by provider, such as
+`{"ollama":"qwen2.5:3b"}`. An explicit `--model` takes precedence. In
+`inspect-path`, `FORGE_LLM_MAX_REQUESTS` caps completion HTTP requests across
+retries and fallback, and `FORGE_LLM_TIMEOUT_SECONDS` bounds the inference
+window. JSON output includes attempted models, request counts and reported
+token usage. See [provider reliability settings](docs/specs/local-ollama-structured-output.md#provider-transport-and-routing).
 
 ### End-to-End Orchestration Workflow
 Initiate an autonomous defect investigation:

@@ -371,8 +371,16 @@ def check_docker_environment(docker_image: str = "python:3.11-slim") -> Diagnost
     )
 
 
-def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds: float = 2.0) -> DiagnosticCheck:
+def check_llm_provider(
+    settings: Optional[ForgeSettings] = None,
+    timeout_seconds: float = 2.0,
+    *,
+    provider_name: Optional[str] = None,
+    model: Optional[str] = None,
+) -> DiagnosticCheck:
     """Validate LLM provider configuration, credentials, local Ollama connectivity, and model availability."""
+    from forge.llm.factory import configured_model
+
     cfg = settings or get_settings()
 
     # 1. Enforce cloud fallback forbidden invariant
@@ -386,7 +394,8 @@ def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds
             actionable_remediation="Set FORGE_ALLOW_CLOUD_FALLBACK=false in .env and environment.",
         )
 
-    provider = (cfg.llm_provider or "fake").lower().strip().replace("-", "_")
+    provider = (provider_name or cfg.llm_provider or "fake").lower().strip().replace("-", "_")
+    selected_model = configured_model(provider, cfg, explicit_model=model)
 
     # 2. Fake Provider (offline mock)
     if provider == "fake":
@@ -394,8 +403,8 @@ def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds
             name="LLM Provider (fake)",
             category=DiagnosticCategory.AVAILABLE_HEALTHY,
             is_healthy=True,
-            message=f"Deterministic offline mock active (Model: {cfg.llm_model or 'forge-fake-model'}, no network/credentials required).",
-            details={"provider": "fake", "model": cfg.llm_model or "forge-fake-model", "local": True},
+            message=f"Deterministic offline mock active (Model: {selected_model}, no network/credentials required).",
+            details={"provider": "fake", "model": selected_model, "local": True},
         )
 
     # 3. Local Ollama Provider
@@ -403,7 +412,7 @@ def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds
         from forge.llm.url_safety import URLSecurityError, validate_url_target
 
         base_url = cfg.ollama_base_url.rstrip("/")
-        req_model = cfg.llm_model or "qwen3:4b"
+        req_model = selected_model
         tags_url = f"{base_url}/api/tags"
 
         class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -511,7 +520,7 @@ def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds
             category=DiagnosticCategory.MISCONFIGURED_ENV,
             is_healthy=False,
             message=f"Provider '{provider}' selected but credentials are not configured ({env_var_name} is empty).",
-            details={"provider": provider, "configured": False},
+            details={"provider": provider, "model": selected_model, "configured": False},
             actionable_remediation=f"Add {env_var_name} to your .env file or switch to 'ollama' or 'fake'.",
         )
 
@@ -520,7 +529,7 @@ def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds
         category=DiagnosticCategory.AVAILABLE_HEALTHY,
         is_healthy=True,
         message=f"Provider '{provider}' credentials configured (external network required for live requests).",
-        details={"provider": provider, "configured": True, "requires_network": True},
+        details={"provider": provider, "model": selected_model, "configured": True, "requires_network": True},
     )
 
 

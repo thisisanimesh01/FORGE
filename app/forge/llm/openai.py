@@ -1,6 +1,9 @@
 """OpenAI-compatible LLM provider implementation using standard httpx."""
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
+import math
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -25,6 +28,23 @@ from forge.llm.provider import (
     LLMTimeoutError,
     LLMUnavailableError,
 )
+
+
+def _server_retry_delay(header: Optional[str]) -> Optional[float]:
+    """Parse Retry-After delta seconds or an HTTP date."""
+    if not isinstance(header, str) or not header.strip():
+        return None
+    try:
+        seconds = float(header)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(header)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            seconds = max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def validate_tool_arguments(tool_def: ToolDefinition, args: Any) -> Tuple[bool, Optional[str]]:
@@ -234,9 +254,25 @@ class OpenAICompatibleProvider:
         import threading
         settings = get_settings()
         self.api_key = api_key if api_key is not None else ""
-        self.model = model or settings.llm_model
         raw_base = api_base or settings.llm_api_base or ""
         self.api_base = raw_base.rstrip("/")
+        if model and model.strip():
+            self.model = model.strip()
+        else:
+            from forge.llm.factory import _DEFAULT_BASE_URLS, configured_model
+
+            primary = settings.llm_provider or "fake"
+            provider_name = next(
+                (name for name, url in _DEFAULT_BASE_URLS.items() if url == self.api_base), None
+            )
+            ollama_base = (getattr(settings, "ollama_base_url", None) or "http://localhost:11434").rstrip("/").removesuffix("/v1")
+            if self.api_base in (ollama_base, f"{ollama_base}/v1"):
+                provider_name = "ollama"
+            if provider_name is None and (
+                not api_base or self.api_base == (settings.llm_api_base or "").rstrip("/")
+            ):
+                provider_name = primary
+            self.model = configured_model(provider_name, settings) if provider_name else ""
         self.timeout_seconds = timeout_seconds if timeout_seconds is not None else getattr(settings, "llm_timeout_seconds", 60.0)
         self.max_retries = max(0, max_retries)
         self.retry_backoff_seconds = (
@@ -334,8 +370,116 @@ class OpenAICompatibleProvider:
 
         return payload
 
+    def _post_completion(
+        self,
+        client: httpx.Client,
+        url: str,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+        post_kwargs: Dict[str, Any],
+        *,
+        deadline: float,
+        max_attempts: Optional[int],
+    ) -> Tuple[httpx.Response, Optional[str], int]:
+        """Share the deadline and HTTP attempt budget across all retry paths."""
+        attempts = 0
+        retries = 0
+
+        def failure(error: LLMProviderError) -> LLMProviderError:
+            error.transport_attempts = attempts
+            return error
+
+        def safe_detail(value: str, length: int) -> str:
+            if self.api_key:
+                value = value.replace(self.api_key, "[REDACTED_SECRET]")
+            return redact_secrets(value)[:length]
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise failure(LLMTimeoutError("LLM request deadline exceeded."))
+            attempts += 1
+            can_send_again = max_attempts is None or attempts < max_attempts
+            can_retry = can_send_again and retries < self.max_retries
+            delay = self.retry_backoff_seconds * (2 ** retries)
+            try:
+                response = client.post(
+                    url, json=payload, headers=headers, timeout=remaining, **post_kwargs
+                )
+            except httpx.RequestError as exc:
+                if can_retry and delay < deadline - time.monotonic():
+                    retries += 1
+                    time.sleep(delay)
+                    continue
+                detail = safe_detail(str(exc), 200)
+                if isinstance(exc, httpx.TimeoutException):
+                    raise failure(LLMTimeoutError(f"LLM request timed out: {detail}")) from None
+                raise failure(LLMUnavailableError(
+                    f"Network error connecting to LLM provider: {detail}"
+                )) from None
+
+            if time.monotonic() >= deadline:
+                raise failure(LLMTimeoutError("LLM request deadline exceeded."))
+            status = response.status_code
+            if 300 <= status < 400:
+                raise failure(LLMUnavailableError(
+                    f"HTTP redirect (status {status}) from LLM endpoint rejected by SSRF policy."
+                ))
+            if status == 200:
+                response_format = payload.get("response_format") or {}
+                return response, response_format.get("type"), attempts
+            if status in (401, 403):
+                raise failure(LLMAuthenticationError(
+                    f"LLM authentication failed (HTTP {status}). Check provider credentials."
+                ))
+            if status == 429:
+                retry_after = _server_retry_delay(response.headers.get("Retry-After"))
+                if can_retry and retry_after is not None:
+                    delay = max(delay, retry_after)
+                    if delay <= 30 and delay < deadline - time.monotonic():
+                        retries += 1
+                        time.sleep(delay)
+                        continue
+                error = LLMRateLimitError(
+                    f"LLM rate limit or quota exceeded (HTTP 429): {safe_detail(response.text, 200)}"
+                )
+                error.retry_after_seconds = retry_after
+                raise failure(error)
+            if status >= 500:
+                if can_retry and delay < deadline - time.monotonic():
+                    retries += 1
+                    time.sleep(delay)
+                    continue
+                raise failure(LLMUnavailableError(
+                    f"LLM provider service error (HTTP {status}): {safe_detail(response.text, 200)}"
+                ))
+            if status == 400:
+                detail = response.text.lower()
+                if "context_length" in detail or "token" in detail or "maximum context" in detail:
+                    raise failure(LLMContextLengthError(
+                        f"LLM context length exceeded: {safe_detail(response.text, 200)}"
+                    ))
+                if can_send_again and "response_format" in payload and (
+                    "response_format" in detail or "json_schema" in detail
+                ):
+                    payload = payload.copy()
+                    if (payload["response_format"] or {}).get("type") == "json_schema":
+                        payload["response_format"] = {"type": "json_object"}
+                    else:
+                        del payload["response_format"]
+                    continue
+                raise failure(LLMProviderError(
+                    f"LLM API bad request (HTTP 400): {safe_detail(response.text, 300)}"
+                ))
+            raise failure(LLMProviderError(
+                f"Unexpected HTTP status {status} from LLM provider: {safe_detail(response.text, 200)}"
+            ))
+
     def generate(self, request: LLMRequest) -> LLMResponse:
         """Send chat completion request to endpoint and parse response."""
+        started = time.monotonic()
+        timeout = min(self.timeout_seconds, request.timeout_seconds or self.timeout_seconds)
+        deadline = started + timeout
         if not self.is_available():
             raise LLMAuthenticationError(
                 "LLM provider is not configured. Please set provider credentials or configure a local provider."
@@ -376,117 +520,33 @@ class OpenAICompatibleProvider:
             if pinned.scheme == "https":
                 post_kwargs["extensions"] = {"sni_hostname": pinned.host}
 
-        payload = self._build_payload(request)
+        resp, actual_format, attempts = self._post_completion(
+            client, target_url, headers, self._build_payload(request), post_kwargs,
+            deadline=deadline, max_attempts=request.max_transport_attempts,
+        )
 
-        total_attempts = 1 + self.max_retries
-        resp: Optional[httpx.Response] = None
+        def malformed(message: str) -> LLMProviderError:
+            error = LLMProviderError(message)
+            error.transport_attempts = attempts
+            return error
 
-        for attempt in range(total_attempts):
-            try:
-                resp = client.post(target_url, json=payload, headers=headers, **post_kwargs)
-                if 300 <= resp.status_code < 400:
-                    raise LLMUnavailableError(
-                        f"HTTP redirect (status {resp.status_code}) from LLM endpoint rejected by SSRF policy."
-                    )
-                if resp.status_code >= 500 and attempt < total_attempts - 1:
-                    time.sleep(self.retry_backoff_seconds * (2 ** attempt))
-                    continue
-                break
-            except LLMUnavailableError:
-                raise
-            except httpx.TimeoutException as exc:
-                if attempt < total_attempts - 1:
-                    time.sleep(self.retry_backoff_seconds * (2 ** attempt))
-                    continue
-                raise LLMTimeoutError(f"LLM request timed out after {self.timeout_seconds}s: {exc}")
-            except httpx.RequestError as exc:
-                if attempt < total_attempts - 1:
-                    time.sleep(self.retry_backoff_seconds * (2 ** attempt))
-                    continue
-                sanitized_err = redact_secrets(str(exc))
-                raise LLMUnavailableError(f"Network error connecting to LLM provider at {self.api_base}: {sanitized_err}")
-
-        assert resp is not None  # Guard for type-checker
-
-        # Handle HTTP error status codes
-        if resp.status_code == 401 or resp.status_code == 403:
-            raise LLMAuthenticationError(
-                f"LLM authentication failed (HTTP {resp.status_code}). Check provider credentials."
-            )
-
-        if resp.status_code == 429:
-            raise LLMRateLimitError(
-                f"LLM rate limit or quota exceeded (HTTP 429): {redact_secrets(resp.text[:200])}"
-            )
-
-        if resp.status_code == 400:
-            err_text = resp.text.lower()
-            if "context_length" in err_text or "token" in err_text or "maximum context" in err_text:
-                raise LLMContextLengthError(
-                    f"LLM context length exceeded: {redact_secrets(resp.text[:200])}"
-                )
-            if "response_format" in err_text or "json_schema" in err_text:
-                # Provider rejected structured output specification; attempt graceful downgrade on the same provider
-                rf = payload.get("response_format")
-                if isinstance(rf, dict) and rf.get("type") == "json_schema":
-                    payload["response_format"] = {"type": "json_object"}
-                    try:
-                        fallback_resp = client.post(target_url, json=payload, headers=headers, **post_kwargs)
-                        if 300 <= fallback_resp.status_code < 400:
-                            raise LLMUnavailableError("HTTP redirect from LLM endpoint rejected by SSRF policy.")
-                        if fallback_resp.status_code == 200:
-                            resp = fallback_resp
-                        elif fallback_resp.status_code == 400 and "response_format" in fallback_resp.text.lower():
-                            del payload["response_format"]
-                            no_rf_resp = client.post(target_url, json=payload, headers=headers, **post_kwargs)
-                            if 300 <= no_rf_resp.status_code < 400:
-                                raise LLMUnavailableError("HTTP redirect from LLM endpoint rejected by SSRF policy.")
-                            if no_rf_resp.status_code == 200:
-                                resp = no_rf_resp
-                    except LLMUnavailableError:
-                        raise
-                    except Exception:
-                        pass
-                elif "response_format" in payload:
-                    del payload["response_format"]
-                    try:
-                        no_rf_resp = client.post(target_url, json=payload, headers=headers, **post_kwargs)
-                        if 300 <= no_rf_resp.status_code < 400:
-                            raise LLMUnavailableError("HTTP redirect from LLM endpoint rejected by SSRF policy.")
-                        if no_rf_resp.status_code == 200:
-                            resp = no_rf_resp
-                    except LLMUnavailableError:
-                        raise
-                    except Exception:
-                        pass
-
-            if resp.status_code == 400:
-                raise LLMProviderError(f"LLM API bad request (HTTP 400): {redact_secrets(resp.text[:300])}")
-
-        if resp.status_code >= 500:
-            raise LLMUnavailableError(
-                f"LLM provider service error (HTTP {resp.status_code}): {redact_secrets(resp.text[:200])}"
-            )
-
-        if resp.status_code != 200:
-            raise LLMProviderError(
-                f"Unexpected HTTP status {resp.status_code} from LLM provider: {redact_secrets(resp.text[:200])}"
-            )
-
-        # Parse valid JSON response
         try:
             data = resp.json()
-        except Exception as exc:
-            raise LLMProviderError(f"Malformed JSON returned by LLM provider: {exc}")
-
-        choices = data.get("choices", [])
-        if not choices:
-            raise LLMProviderError("LLM response contained no choices")
-
+        except ValueError:
+            raise malformed("Malformed JSON returned by LLM provider.") from None
+        if not isinstance(data, dict):
+            raise malformed("LLM response root must be a JSON object.")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise malformed("LLM response contained no choices.")
         first_choice = choices[0]
-        msg_data = first_choice.get("message", {})
-        finish_reason = first_choice.get("finish_reason", "stop")
+        if not isinstance(first_choice, dict) or not isinstance(first_choice.get("message"), dict):
+            raise malformed("LLM response choice did not contain a message.")
+        msg_data = first_choice["message"]
+        finish_reason = first_choice.get("finish_reason") or "stop"
         content = msg_data.get("content")
+        if content is not None and not isinstance(content, str):
+            raise malformed("LLM response message content must be text or null.")
 
         # Parse tool calls
         tool_calls: List[ToolCallRequest] = []
@@ -494,8 +554,12 @@ class OpenAICompatibleProvider:
         extraction_error: Optional[str] = None
 
         if raw_tool_calls:
+            if not isinstance(raw_tool_calls, list):
+                raise malformed("LLM response tool_calls must be an array.")
             for idx, tc in enumerate(raw_tool_calls):
-                fn = tc.get("function", {})
+                if not isinstance(tc, dict) or not isinstance(tc.get("function"), dict):
+                    raise malformed("LLM response contained an invalid tool call.")
+                fn = tc["function"]
                 call_id = tc.get("id") or f"call_{idx}"
                 name = fn.get("name", "")
                 raw_args = fn.get("arguments", "{}")
@@ -524,11 +588,15 @@ class OpenAICompatibleProvider:
                 tool_calls = extracted
                 finish_reason = "tool_calls"
 
-        usage = data.get("usage", {})
-        p_tokens = usage.get("prompt_tokens", 0)
-        c_tokens = usage.get("completion_tokens", 0)
-        t_tokens = usage.get("total_tokens", p_tokens + c_tokens)
-        resp_model = data.get("model", self.model)
+        def token_count(value: Any, default: int = 0) -> int:
+            return value if type(value) is int and value >= 0 else default
+
+        usage = data.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        p_tokens = token_count(usage.get("prompt_tokens"))
+        c_tokens = token_count(usage.get("completion_tokens"))
+        t_tokens = token_count(usage.get("total_tokens"), p_tokens + c_tokens)
+        resp_model = data.get("model") or request.model or self.model
 
         return LLMResponse(
             content=content,
@@ -538,5 +606,8 @@ class OpenAICompatibleProvider:
             completion_tokens=c_tokens,
             total_tokens=t_tokens,
             model=resp_model,
+            transport_attempts=attempts,
+            elapsed_seconds=round(time.monotonic() - started, 6),
+            response_format_used=actual_format,
             extraction_error=extraction_error,
         )

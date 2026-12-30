@@ -59,6 +59,12 @@ class ForgeSettings(BaseSettings):
         description="LLM provider: fake, ollama, groq, gemini, or deepseek",
     )
     llm_model: str = Field(default="", description="Model identifier (provider default used when empty)")
+    provider_models: dict[str, str] = Field(
+        default_factory=dict, description="Model overrides keyed by provider",
+    )
+    verified_free_cloud_models: list[str] = Field(
+        default_factory=list, description="Operator-verified free-only provider=model alternatives",
+    )
     llm_api_base: Optional[str] = Field(default=None, description="Custom API endpoint base URL override (for proxy/vLLM)")
 
     # Per-provider credentials and configuration (supports *_API_KEY and *_API conventions)
@@ -87,8 +93,8 @@ class ForgeSettings(BaseSettings):
     max_steps: int = Field(default=10, description="Maximum agent execution turns per investigation")
     step_timeout_seconds: int = Field(default=60, description="Timeout in seconds per tool execution")
     llm_timeout_seconds: float = Field(
-        default=120.0,
-        description="Timeout in seconds for LLM API requests",
+        default=120.0, gt=0, allow_inf_nan=False,
+        description="Total timeout in seconds for LLM completion requests and retries",
         validation_alias=AliasChoices("LLM_TIMEOUT_SECONDS", "FORGE_LLM_TIMEOUT_SECONDS"),
     )
     max_output_bytes: int = Field(default=50_000, description="Maximum allowed output bytes per tool execution")
@@ -119,17 +125,17 @@ class ForgeSettings(BaseSettings):
 
     # Bounded retry / backoff controls for provider invocations
     llm_max_retries: int = Field(
-        default=1,
+        default=1, ge=0, le=5,
         description="Maximum retry attempts for provider invocations (bounded)",
     )
     llm_retry_backoff_seconds: float = Field(
-        default=0.5,
+        default=0.5, ge=0, allow_inf_nan=False,
         description="Base backoff seconds for bounded provider retries (exponential)",
     )
 
     # Request budget control for provider invocations
     llm_max_requests: Optional[int] = Field(
-        default=None,
+        default=None, ge=0,
         description="Optional maximum number of provider requests per analysis run (None = unlimited)",
     )
 
