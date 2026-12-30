@@ -354,7 +354,7 @@ def test_bare_path_basic(tmp_path):
     repo = _make_minimal_repo(tmp_path)
     proc = _run_forge(str(repo))
     assert proc.returncode == 0, f"STDERR: {proc.stderr}"
-    assert "Analysis Result" in proc.stdout
+    assert "FORGE Summary" in proc.stdout
     assert "static-only" not in proc.stdout.lower()
 
 
@@ -364,7 +364,7 @@ def test_bare_path_with_spaces(tmp_path):
     assert " " in str(repo)
     proc = _run_forge(str(repo))
     assert proc.returncode == 0, f"STDERR: {proc.stderr}"
-    assert "Analysis Result" in proc.stdout
+    assert "FORGE Summary" in proc.stdout
 
 
 def test_bare_path_no_llm(tmp_path):
@@ -372,7 +372,7 @@ def test_bare_path_no_llm(tmp_path):
     repo = _make_minimal_repo(tmp_path)
     proc = _run_forge(str(repo), "--no-llm")
     assert proc.returncode == 0, f"STDERR: {proc.stderr}"
-    assert "**Mode**: static-only" in proc.stdout
+    assert "mode=static-only" in proc.stdout
 
 
 def test_bare_path_json(tmp_path):
@@ -403,6 +403,15 @@ def test_inspect_path_no_llm(tmp_path):
     repo = _make_minimal_repo(tmp_path)
     proc = _run_forge("inspect-path", str(repo), "--no-llm")
     assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "mode=static-only" in proc.stdout
+
+
+def test_inspect_path_detailed_no_llm(tmp_path):
+    """forge inspect-path --detailed preserves full markdown report."""
+    repo = _make_minimal_repo(tmp_path)
+    proc = _run_forge("inspect-path", str(repo), "--no-llm", "--detailed")
+    assert proc.returncode == 0, f"STDERR: {proc.stderr}"
+    assert "Analysis Result" in proc.stdout
     assert "**Mode**: static-only" in proc.stdout
 
 

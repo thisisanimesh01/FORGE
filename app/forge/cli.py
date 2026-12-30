@@ -24,6 +24,150 @@ class AnalysisWarning:
     level: str = "info"
 
 
+def _emit_progress(message: str, *, json_output: bool) -> None:
+    """Emit a concise single-line progress update unless JSON output is requested."""
+    if not json_output:
+        typer.echo(message)
+
+
+def _format_workflow_and_verification_lines(p15_results: Optional[Dict[str, Any]]) -> List[str]:
+    """Render concise workflow execution and verification summary lines."""
+    if not p15_results:
+        return []
+    lines: List[str] = []
+    if p15_results.get("error"):
+        lines.append(f"Workflow error: {p15_results['error']}")
+        return lines
+
+    plans = p15_results.get("plans") or []
+    executions = p15_results.get("executions") or []
+    root_cause = p15_results.get("root_cause")
+    repair_session = p15_results.get("repair_session")
+    dossier = p15_results.get("repair_dossier")
+    repair_error = p15_results.get("repair_error")
+
+    exec_statuses = [e.get("status", "unknown") for e in executions]
+    exec_summary = ", ".join(exec_statuses) if exec_statuses else "none"
+    rc_summary = "identified" if root_cause else "none"
+    lines.append(
+        f"Workflow: plans={len(plans)} | executions={exec_summary} | root_cause={rc_summary}"
+    )
+
+    if repair_session is not None:
+        attempts = repair_session.get("attempts")
+        attempt_count = len(attempts) if isinstance(attempts, list) else repair_session.get("attempt_count", 0)
+        lines.append(
+            f"Repair session: {repair_session.get('session_id', 'unknown')} "
+            f"(status={repair_session.get('status', 'unknown')}, attempts={attempt_count})"
+        )
+
+    if dossier is not None:
+        status = dossier.get("actual_verification_status", "unknown")
+        lines.append(f"Verification status: {status}")
+        ba = dossier.get("before_and_after_results") or {}
+        baseline = ba.get("baseline_failure_evidence")
+        patched = ba.get("patched_passing_evidence")
+        if baseline:
+            lines.append(
+                "  Baseline check: "
+                f"{baseline.get('outcome', 'unknown')} "
+                f"(passed={baseline.get('tests_passed', 0)}, "
+                f"failed={baseline.get('tests_failed', 0)}, "
+                f"errored={baseline.get('tests_errored', 0)})"
+            )
+        if patched:
+            lines.append(
+                "  Patched check: "
+                f"{patched.get('outcome', 'unknown')} "
+                f"(passed={patched.get('tests_passed', 0)}, "
+                f"failed={patched.get('tests_failed', 0)}, "
+                f"errored={patched.get('tests_errored', 0)})"
+            )
+        if ba.get("regression_classification"):
+            lines.append(f"  Regression check: {ba['regression_classification']}")
+        patch_digest = dossier.get("patch_digest") or ""
+        if patch_digest:
+            lines.append(f"  Patch digest: {patch_digest[:12]}")
+        if dossier.get("failure_reason"):
+            lines.append(f"  Failure reason: {dossier['failure_reason']}")
+        approval_req = dossier.get("approval_required", True)
+        approval_status = dossier.get("approval_status", "pending")
+        lines.append(
+            f"  Repair approval: {approval_status} (required={'yes' if approval_req else 'no'})"
+        )
+        next_actions = dossier.get("required_next_actions") or []
+        if next_actions:
+            lines.append(f"  Next actions: {'; '.join(str(a) for a in next_actions)}")
+    elif repair_error:
+        lines.append(f"Repair error: {repair_error}")
+
+    return lines
+
+
+def _format_contribution_lines(
+    p15_results: Optional[Dict[str, Any]],
+    *,
+    static_only: bool = False,
+) -> List[str]:
+    """Render contribution preparation status and authorization requirements."""
+    if not p15_results:
+        return []
+    elig = p15_results.get("contribution_eligibility")
+    c_plan = p15_results.get("contribution_plan")
+    c_sess = p15_results.get("contribution_session")
+    dossier = p15_results.get("repair_dossier")
+
+    lines: List[str] = []
+    if elig is not None:
+        if elig.get("status") == "unavailable":
+            lines.append(f"Contribution preparation: unavailable ({elig.get('reason', 'unknown')})")
+            lines.append("Authorization: explicit operator approval required before any external publication")
+            return lines
+        decision = elig.get("decision", "unknown")
+        lines.append(f"Contribution eligibility: {decision}")
+        if c_sess is not None:
+            lines.append(
+                f"Contribution preparation: stage={c_sess.get('stage', 'unknown')} "
+                "(dry-run; no external publication)"
+            )
+            if c_sess.get("errors"):
+                lines.append(f"  Preparation notes: {'; '.join(str(e) for e in c_sess['errors'])}")
+
+        approval_req = elig.get("approval_required", True)
+        auth_id = c_sess.get("authorization_id") if c_sess else None
+        auth_state = f"authorized ({auth_id})" if auth_id else "pending explicit operator authorization"
+        lines.append(
+            f"Authorization: required={'yes' if approval_req else 'no'} — {auth_state}"
+        )
+        if c_plan is not None:
+            reqs: List[str] = []
+            if c_plan.get("dco_required"):
+                reqs.append("DCO sign-off")
+            if c_plan.get("cla_required"):
+                reqs.append("CLA")
+            if c_plan.get("issue_first_required"):
+                reqs.append("linked issue required")
+            for cond in c_plan.get("policy_conditions") or []:
+                reqs.append(str(cond))
+            if reqs:
+                lines.append(f"  Policy requirements: {', '.join(reqs)}")
+        reasons = elig.get("reasons") or []
+        if reasons:
+            lines.append(f"  Eligibility details: {'; '.join(str(r) for r in reasons)}")
+        req_actions = elig.get("required_actions") or []
+        if req_actions:
+            lines.append(f"  Required actions: {'; '.join(str(a) for a in req_actions)}")
+    elif dossier is not None:
+        status = dossier.get("actual_verification_status")
+        if status == "VERIFIED_FIXED" and static_only:
+            lines.append("Contribution preparation: skipped (static-only mode)")
+            lines.append("Authorization: explicit operator approval required before any external publication")
+        elif status != "VERIFIED_FIXED":
+            lines.append(f"Contribution preparation: blocked (verification status={status})")
+            lines.append("Authorization: verified repair and explicit operator approval required")
+    return lines
+
+
 @dataclass
 class AnalysisResult:
     repository_identity: dict = field(default_factory=dict)
@@ -52,6 +196,44 @@ class AnalysisResult:
     selection_index: Optional[int] = None
     p15_results: Optional[Dict[str, Any]] = None
 
+    def to_concise_summary(self) -> str:
+        """Render a concise, scannable terminal summary for interactive CLI use."""
+        target = self.repository_identity.get("target") or "unknown"
+        lines = [
+            f"FORGE Summary ({self.run_id or 'unknown'}) — mode={self.analysis_mode}, "
+            f"completed={self.completed}, duration={self.duration_seconds:.2f}s",
+            f"Files: {self.files_analyzed} analyzed / {self.files_discovered} discovered "
+            f"(excluded={self.files_excluded}, skipped={self.files_skipped})",
+            f"Findings: {len(self.findings)}"
+            + (f" (rejected={len(self.rejected_findings)})" if self.rejected_findings else ""),
+        ]
+        important_warnings = [
+            w for w in self.warnings if w.level in {"warning", "error"} or not self.completed
+        ]
+        for w in important_warnings:
+            lines.append(f"Warning [{w.level}]: {w.message}")
+
+        if self.selected_finding is not None:
+            ident = self.selected_finding.get("finding_id") or self.selected_finding.get("run_id")
+            title = self.selected_finding.get("finding_title") or self.selected_finding.get("title")
+            run_id = self.selected_finding.get("run_id")
+            title_part = f" — {title}" if title else ""
+            lines.append(f"Selected finding: {ident or 'unknown'}{title_part}")
+            if run_id:
+                lines.append(f"Resume command: forge p15-resume {run_id} --workspace {target}")
+        elif self.findings:
+            lines.append("Selection: cancelled (no finding persisted)")
+
+        lines.extend(_format_workflow_and_verification_lines(self.p15_results))
+        lines.extend(
+            _format_contribution_lines(
+                self.p15_results,
+                static_only=(self.analysis_mode == "static-only"),
+            )
+        )
+        lines.append("Options: --detailed for full architecture/symbol report | --json for JSON output")
+        return "\n".join(lines)
+
     def to_markdown(self) -> str:
         lines = [f"# Analysis Result: {self.run_id or 'unknown'}", f"**Mode**: {self.analysis_mode}"]
         lines.append(f"**Completed**: {self.completed}")
@@ -74,6 +256,19 @@ class AnalysisResult:
         if self.selected_finding is not None:
             ident = self.selected_finding.get("finding_id") or self.selected_finding.get("run_id")
             lines.append(f"**Selected finding**: {ident or 'unknown'}")
+        wf_lines = _format_workflow_and_verification_lines(self.p15_results)
+        if wf_lines:
+            lines.append("")
+            lines.append("## Workflow & Verification Summary")
+            lines.extend(f"- {item.strip()}" for item in wf_lines)
+        contrib_lines = _format_contribution_lines(
+            self.p15_results,
+            static_only=(self.analysis_mode == "static-only"),
+        )
+        if contrib_lines:
+            lines.append("")
+            lines.append("## Contribution Preparation & Authorization")
+            lines.extend(f"- {item.strip()}" for item in contrib_lines)
         return "\n".join(lines)
 
     def to_json(self) -> str:
@@ -160,6 +355,18 @@ def inspect_path(
     json_output: bool = typer.Option(
         False, "--json", help="Output analysis result as JSON"
     ),
+    detailed: bool = typer.Option(
+        False,
+        "--detailed",
+        "--verbose",
+        "-v",
+        help="Show detailed architecture, symbol, and diagnostic report",
+    ),
+    resume_run_id: Optional[str] = typer.Option(
+        None,
+        "--resume",
+        help="Resume a persisted run ID instead of running new discovery",
+    ),
     provider: Optional[str] = typer.Option(
         None, "--provider", help="Explicit provider name (fake, ollama, groq, gemini, deepseek)"
     ),
@@ -186,22 +393,39 @@ def inspect_path(
     fallback_list: Optional[List[str]] = None
     if fallback_order:
         fallback_list = [item.strip() for item in fallback_order.split(",") if item.strip()]
-    result = _run_unified_cli(
-        path,
-        no_llm=no_llm,
-        provider=provider,
-        model=model,
-        local_only=local_only,
-        static_only=static_only,
-        cloud=cloud,
-        fallback_order=fallback_list,
-        json_output=json_output,
-    )
+    if resume_run_id:
+        result = _resume_unified_cli(
+            path,
+            run_id=resume_run_id,
+            no_llm=no_llm,
+            provider=provider,
+            model=model,
+            local_only=local_only,
+            static_only=static_only,
+            cloud=cloud,
+            json_output=json_output,
+        )
+    else:
+        result = _run_unified_cli(
+            path,
+            no_llm=no_llm,
+            provider=provider,
+            model=model,
+            local_only=local_only,
+            static_only=static_only,
+            cloud=cloud,
+            fallback_order=fallback_list,
+            json_output=json_output,
+        )
     if json_output:
         typer.echo(result.to_json())
-    else:
+    elif detailed:
         typer.echo("")
         typer.echo(result.to_markdown())
+        typer.echo("")
+    else:
+        typer.echo("")
+        typer.echo(result.to_concise_summary())
         typer.echo("")
     if not result.completed:
         raise typer.Exit(code=1)
@@ -561,6 +785,7 @@ def _run_unified_cli(
     except Exception:
         pass
 
+    _emit_progress("[1/5] Acquiring and indexing repository...", json_output=json_output)
     try:
         acquired = acquire_repository(path, allow_local=True)
     except (SecurityError, AcquisitionError) as e:
@@ -608,6 +833,10 @@ def _run_unified_cli(
         )
 
         analysis_mode = "model-backed" if (use_model and resolved_provider is not None) else "static-only"
+        _emit_progress(
+            f"[2/5] Running bounded defect discovery ({analysis_mode})...",
+            json_output=json_output,
+        )
 
         # ---------------------------------------------------------
         # Bounded defect discovery
@@ -794,6 +1023,7 @@ def _run_unified_cli(
                         }
                     )
 
+        _emit_progress("[3/5] Validating and prioritizing findings...", json_output=json_output)
         # 3. Evidence validation of each candidate.
         validated: List[CandidateFinding] = []
         for candidate in candidates:
@@ -867,6 +1097,10 @@ def _run_unified_cli(
         # root-cause analysis after a valid selection handoff.
         p15_results: Optional[Dict[str, Any]] = None
         if selected_finding is not None and store is not None and acquired is not None:
+            _emit_progress(
+                "[4/5] Running reproduction, root-cause, and repair verification...",
+                json_output=json_output,
+            )
             try:
                 from forge.workflow.p15_reproduction import P15ReproductionService
 
@@ -922,6 +1156,10 @@ def _run_unified_cli(
                                 repair_session.final_dossier.actual_verification_status == "VERIFIED_FIXED"
                                 and not static_only
                             ):
+                                _emit_progress(
+                                    "[5/5] Checking contribution preparation and authorization...",
+                                    json_output=json_output,
+                                )
                                 try:
                                     from forge.publication.eligibility import ContributionEligibilityService
 
@@ -1101,6 +1339,211 @@ def _run_unified_cli(
         cleanup_repository(acquired)
 
     return result
+
+
+def _resume_unified_cli(
+    path: str,
+    *,
+    run_id: str,
+    no_llm: bool = False,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    local_only: bool = False,
+    static_only: bool = False,
+    cloud: bool = False,
+    json_output: bool = False,
+) -> AnalysisResult:
+    """Resume a persisted selection handoff and workflow from the SQLite store."""
+    from forge.config import get_settings
+    from forge.repository import acquire_repository, cleanup_repository, validate_target
+    from forge.storage.store import ForgeStore
+    from forge.workflow.p14_selection import load_selection_handoff, verify_selection_handoff
+    from forge.workflow.p15_orchestrator import P15RepairOrchestrator
+    from forge.workflow.p15_repair import P15RepairService
+    from forge.workflow.p15_reproduction import P15ReproductionService
+
+    start_time = time.time()
+    validation = validate_target(path, allow_local=True)
+    if not validation.is_valid or validation.target_type != "local_directory":
+        typer.secho(
+            f"Invalid target: '{redact_secrets(path)}' (only local directories are supported)",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    settings = get_settings()
+    store = ForgeStore(db_path=Path(settings.db_path))
+    _emit_progress(f"[1/3] Loading and verifying handoff for run {run_id}...", json_output=json_output)
+    try:
+        handoff = load_selection_handoff(store, run_id)
+    except Exception as exc:
+        typer.secho(
+            f"Cannot resume run '{redact_secrets(run_id)}': {redact_secrets(str(exc))}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+
+    repo_root = Path(path).resolve()
+    try:
+        verify_selection_handoff(store, handoff, repo_root=repo_root)
+    except Exception as exc:
+        typer.secho(
+            f"Cannot resume run '{redact_secrets(run_id)}': {redact_secrets(str(exc))}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1) from None
+
+    acquired = acquire_repository(path, allow_local=True)
+    try:
+        _emit_progress(
+            "[2/3] Resuming reproduction, root-cause, and repair verification...",
+            json_output=json_output,
+        )
+        service = P15ReproductionService(store=store, workspace_root=acquired.workspace_path)
+        plans = service.build_plans(handoff)
+        executions = [service.execute_plan(p, acquired.workspace_path) for p in plans]
+        report = None
+        successful_plan = None
+        successful_execution = None
+        reproduced = [e for e in executions if e.status == "REPRODUCED"]
+        if reproduced:
+            successful_execution = reproduced[0]
+            successful_plan = next(
+                (p for p in plans if p.plan.plan_id == successful_execution.plan_id),
+                None,
+            )
+            report = service.analyze_root_cause(
+                handoff,
+                successful_plan,
+                successful_execution,
+                repo_root=acquired.workspace_path,
+            )
+            service.persist_root_cause(handoff, report)
+
+        repair_service = P15RepairService(store=store, workspace_root=acquired.workspace_path)
+        orchestrator = P15RepairOrchestrator(store=store, workspace_root=acquired.workspace_path)
+        persisted_session = orchestrator.load_repair_session(run_id)
+        if (
+            persisted_session is not None
+            and persisted_session.status == "IN_PROGRESS"
+            and persisted_session.remaining_attempts > 0
+            and report is not None
+            and successful_plan is not None
+            and successful_execution is not None
+        ):
+            persisted_session = orchestrator.run_repair_session(
+                handoff,
+                successful_plan,
+                successful_execution,
+                report,
+                acquired.workspace_path,
+                existing_session=persisted_session,
+            )
+        persisted_dossier = (
+            persisted_session.final_dossier
+            if persisted_session is not None and persisted_session.final_dossier is not None
+            else repair_service.load_repair_dossier(run_id)
+        )
+
+        contribution_eligibility_payload = None
+        contribution_plan_payload = None
+        contribution_session_payload = None
+        if (
+            persisted_dossier is not None
+            and persisted_dossier.actual_verification_status == "VERIFIED_FIXED"
+            and not static_only
+            and not no_llm
+        ):
+            _emit_progress(
+                "[3/3] Checking contribution preparation and authorization...",
+                json_output=json_output,
+            )
+            try:
+                from forge.publication.eligibility import ContributionEligibilityService
+
+                elig_svc = ContributionEligibilityService(store=store)
+                elig = elig_svc.evaluate(
+                    dossier=persisted_dossier,
+                    repo_root=Path(path),
+                    finding_title=handoff.finding_title,
+                    local_only=local_only,
+                )
+                elig_svc.persist_eligibility(elig)
+                contribution_eligibility_payload = elig.model_dump(mode="json")
+                if elig.decision.value == "ELIGIBLE_FOR_PREPARATION":
+                    from forge.publication.contribution_orchestrator import ContributionOrchestrator
+                    from forge.publication.contribution_plan import build_contribution_plan
+
+                    c_plan = build_contribution_plan(
+                        eligibility=elig,
+                        dossier=persisted_dossier,
+                    )
+                    c_sess = ContributionOrchestrator(store=store).execute_plan(
+                        plan=c_plan,
+                        dossier=persisted_dossier,
+                        eligibility=elig,
+                        repo_root=Path(path),
+                        dry_run=True,
+                    )
+                    contribution_plan_payload = c_plan.model_dump(mode="json")
+                    contribution_session_payload = c_sess.model_dump(mode="json")
+            except Exception as elig_exc:
+                contribution_eligibility_payload = {
+                    "status": "unavailable",
+                    "reason": redact_secrets(str(elig_exc)),
+                }
+
+        p15_results = {
+            "handoff": handoff.model_dump(mode="json"),
+            "plans": [
+                {
+                    "plan_id": p.plan.plan_id,
+                    "strategy": p.strategy,
+                    "executable": p.executable,
+                    "violations": list(p.validation.violations) if p.validation is not None else [],
+                }
+                for p in plans
+            ],
+            "executions": [
+                {
+                    "plan_id": e.plan_id,
+                    "status": e.status,
+                    "classification_outcome": e.classification_outcome,
+                    "reason": e.reason,
+                }
+                for e in executions
+            ],
+            "root_cause": report.model_dump(mode="json") if report is not None else None,
+            "repair_session": persisted_session.model_dump(mode="json") if persisted_session is not None else None,
+            "repair_dossier": persisted_dossier.model_dump(mode="json") if persisted_dossier is not None else None,
+            "contribution_eligibility": contribution_eligibility_payload,
+            "contribution_plan": contribution_plan_payload,
+            "contribution_session": contribution_session_payload,
+            "repair_error": None,
+        }
+        return AnalysisResult(
+            repository_identity={
+                "target": path,
+                "resolved_commit_sha": acquired.resolved_commit_sha,
+                "target_branch": acquired.target_branch,
+            },
+            analysis_mode="static-only" if (no_llm or static_only) else "resumed",
+            duration_seconds=time.time() - start_time,
+            completed=True,
+            run_id=run_id,
+            selected_finding={
+                "run_id": run_id,
+                "finding_id": handoff.finding_id,
+                "finding_title": handoff.finding_title,
+                "classification": handoff.finding_classification,
+            },
+            p15_results=p15_results,
+        )
+    finally:
+        cleanup_repository(acquired)
 def _version_callback(value: bool) -> None:
     """Print FORGE version and exit when --version / -V is passed."""
     if value:
