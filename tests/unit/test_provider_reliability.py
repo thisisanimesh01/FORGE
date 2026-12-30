@@ -129,6 +129,7 @@ def test_invalid_model_json_fallback_obeys_request_limit(
 
         def generate(self, request: LLMRequest) -> LLMResponse:
             self.calls += 1
+            assert '{"execution":"genuine","findings":[]}' in request.messages[0].content
             return LLMResponse(content='{"findings": ', transport_attempts=1)
 
     primary = MalformedProvider()
