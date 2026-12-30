@@ -135,8 +135,9 @@ class VerificationSandbox:
             max_stderr_bytes=capped_output_bytes,
         )
 
+        py_path = "src:." if (Path(workspace_path) / "src").is_dir() else "."
         safe_env = {
-            "PYTHONPATH": ".",
+            "PYTHONPATH": py_path,
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }

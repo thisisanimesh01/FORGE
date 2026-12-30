@@ -7,6 +7,7 @@ the Final Review Readiness Gate. Never auto-merges target contribution PRs.
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
@@ -219,6 +220,7 @@ class ModelBackedLifecycleProvider:
         model_name: Optional[str],
         repo_root: Path,
         allowed_files: Set[str],
+        inspector: Optional[GitHubAuthInspector] = None,
         max_requests: int = 3,
         request_timeout_seconds: float = 180.0,
     ) -> None:
@@ -227,23 +229,38 @@ class ModelBackedLifecycleProvider:
         self.model_name = model_name or "default"
         self.repo_root = Path(repo_root).resolve()
         self.allowed_files = sorted(allowed_files)
+        self.inspector = inspector
         self.max_requests = max_requests
         self.request_timeout_seconds = request_timeout_seconds
         self.requests_used = 0
 
-    def _read_bounded_context(self) -> str:
+    def _read_bounded_context(self, session: Optional[ContributionLifecycleSession] = None) -> str:
         parts: List[str] = []
         budget = 10000
         for rel in self.allowed_files:
             if budget <= 0:
                 break
-            p = (self.repo_root / rel).resolve()
-            if not p.is_file():
-                continue
-            try:
-                text = p.read_text(encoding="utf-8", errors="replace")[:3500]
-            except Exception:
-                continue
+            text: Optional[str] = None
+            if self.inspector is not None and session is not None and session.fork_owner and session.fork_repo and session.current_head_sha:
+                try:
+                    resp = self.inspector._request_get(
+                        f"/repos/{session.fork_owner}/{session.fork_repo}/contents/{rel}",
+                        params={"ref": session.current_head_sha},
+                    )
+                    if resp.status_code == 200:
+                        b64 = resp.json().get("content") or ""
+                        if b64:
+                            text = base64.b64decode(b64).decode("utf-8", errors="replace")[:3500]
+                except Exception:
+                    text = None
+            if text is None:
+                p = (self.repo_root / rel).resolve()
+                if not p.is_file():
+                    continue
+                try:
+                    text = p.read_text(encoding="utf-8", errors="replace")[:3500]
+                except Exception:
+                    continue
             chunk = f"=== {rel} ===\n{text}\n"
             parts.append(chunk[:budget])
             budget -= len(chunk)
@@ -259,7 +276,7 @@ class ModelBackedLifecycleProvider:
                     role=MessageRole.SYSTEM,
                     content=(
                         "You are a software maintenance engineer. Respond ONLY with valid JSON containing keys: "
-                        "unified_diff (string), commit_message (string), extra_test_file (string or null), "
+                        "unified_diff (string; may be empty if only adding extra_test_file), commit_message (string), extra_test_file (string or null), "
                         "extra_test_code (string or null), summary (string). "
                         "Modify ONLY the allowed source files; never touch .github/workflows or secrets."
                     ),
@@ -280,10 +297,14 @@ class ModelBackedLifecycleProvider:
             payload = extract_json_payload(raw)
         except Exception:
             return None
-        if not isinstance(payload, dict) or not payload.get("unified_diff") or not payload.get("commit_message"):
+        if not isinstance(payload, dict) or not payload.get("commit_message"):
+            return None
+        has_diff = bool(str(payload.get("unified_diff") or "").strip())
+        has_test = bool(payload.get("extra_test_file") and payload.get("extra_test_code"))
+        if not has_diff and not has_test:
             return None
         return RemediationCandidate(
-            unified_diff=str(payload["unified_diff"]),
+            unified_diff=str(payload.get("unified_diff") or ""),
             commit_message=str(payload["commit_message"]),
             extra_test_file=payload.get("extra_test_file"),
             extra_test_code=payload.get("extra_test_code"),
@@ -294,7 +315,7 @@ class ModelBackedLifecycleProvider:
     def generate_for_ci_failure(
         self, diagnosis: CIFailureDiagnosis, session: ContributionLifecycleSession
     ) -> Optional[RemediationCandidate]:
-        ctx = self._read_bounded_context()
+        ctx = self._read_bounded_context(session)
         prompt = (
             f"CI failed on PR #{session.pr_number} ({session.repo_full_name}) head {diagnosis.head_sha[:12]}.\n"
             f"Failure category: {diagnosis.category.value}\n"
@@ -308,7 +329,7 @@ class ModelBackedLifecycleProvider:
     def generate_for_feedback(
         self, item: FeedbackItem, session: ContributionLifecycleSession
     ) -> Optional[RemediationCandidate]:
-        ctx = self._read_bounded_context()
+        ctx = self._read_bounded_context(session)
         prompt = (
             f"Maintainer ({item.author_login}) left feedback on PR #{session.pr_number} ({session.repo_full_name}):\n"
             f"Category: {item.category.value}\n"
@@ -439,6 +460,7 @@ class ContributionLifecycleOrchestrator:
                 model_name=model_name,
                 repo_root=repo_root,
                 allowed_files=allowed_files,
+                inspector=gh,
                 max_requests=max(1, session.budgets.max_remediation_attempts + session.budgets.max_followup_commits),
             )
             if remediation_provider is None:
@@ -799,15 +821,16 @@ class ContributionLifecycleOrchestrator:
                 if is_protected_path(f, base_dir=ws_dir) or is_protected_name(Path(f).name):
                     return False, None, f"Forbidden protected file '{f}'."
 
-            f_out = applier.apply_patch(
-                workspace_path=ws_dir,
-                unified_diff=candidate.unified_diff,
-                allowed_files=src_allowed,
-            )
-            if not f_out.success:
-                return False, None, f"Follow-up patch rejected: {'; '.join(f_out.errors)}"
-
-            staged_files = list(f_out.modified_files)
+            staged_files: List[str] = []
+            if candidate.unified_diff.strip():
+                f_out = applier.apply_patch(
+                    workspace_path=ws_dir,
+                    unified_diff=candidate.unified_diff,
+                    allowed_files=src_allowed,
+                )
+                if not f_out.success:
+                    return False, None, f"Follow-up patch rejected: {'; '.join(f_out.errors)}"
+                staged_files.extend(f_out.modified_files)
             if dossier.candidate_patch is not None:
                 staged_files.extend(dossier.candidate_patch.affected_files)
             if dossier.regression_test_artifacts is not None:

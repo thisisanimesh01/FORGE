@@ -157,28 +157,31 @@ REAL_WORLD_DEFECTS: List[HistoricalDefectSpec] = [
         upstream_pr_url="https://github.com/pypa/packaging/pull/1652",
         title="dependency_groups accepts bytes/bytearray group values",
         description=(
-            "In src/packaging/dependency_groups.py, dependency group resolution should reject "
-            "bytes and bytearray values inside dependency groups rather than treating them as valid strings or sequences."
+            "In src/packaging/dependency_groups.py, dependency group resolution treats bytes and "
+            "bytearray group values (e.g. {'dev': b'foo'}) as sequences instead of rejecting them with TypeError."
         ),
         affected_file="src/packaging/dependency_groups.py",
         start_line=1,
         end_line=120,
         defect_category="validation_error",
-        repro_test_hint="DependencyGroupResolver rejects bytes/bytearray group values",
+        repro_test_hint="DependencyGroupResolver({'dev': b''}).resolve('dev') should reject empty bytes with ExceptionGroup/TypeError",
         repro_test_code=(
             "import pytest\n"
             "from packaging.dependency_groups import DependencyGroupResolver\n\n"
             "def test_repro_bytes_group():\n"
-            "    with pytest.raises((Exception,)):\n"
-            "        DependencyGroupResolver({'g': [b'pytest']}).resolve('g')\n"
+            "    with pytest.raises(ExceptionGroup) as excinfo:\n"
+            "        DependencyGroupResolver({'dev': b''}).resolve('dev')\n"
+            "    assert any(isinstance(e, TypeError) for e in excinfo.value.exceptions)\n"
         ),
         existing_test_target="tests/test_dependency_groups.py",
         held_out_test_code=(
             "import pytest\n"
-            "from packaging.dependency_groups import DependencyGroupError, resolve\n\n"
-            "def test_held_out_reject_bytes_group():\n"
-            "    with pytest.raises((DependencyGroupError, TypeError, ValueError)):\n"
-            "        resolve({'g': [b'pytest']}, 'g')\n"
+            "from packaging.dependency_groups import resolve_dependency_groups\n\n"
+            "def test_held_out_reject_bytes_and_bytearray_group():\n"
+            "    for raw in (b'', bytearray(b'')):\n"
+            "        with pytest.raises(ExceptionGroup) as excinfo:\n"
+            "            resolve_dependency_groups({'dev': raw}, 'dev')\n"
+            "        assert any(isinstance(e, TypeError) for e in excinfo.value.exceptions)\n"
         ),
     ),
     HistoricalDefectSpec(
@@ -192,30 +195,40 @@ REAL_WORLD_DEFECTS: List[HistoricalDefectSpec] = [
         upstream_pr_url="https://github.com/pallets/flask/pull/6096",
         title="Fix .partition(':') usage on potential IPv6 addresses",
         description=(
-            "In src/flask/app.py, splitting host/port with .partition(':') fails on bracketed IPv6 "
-            "addresses like '[::1]:5000' because partition splits on the first colon instead of rpartition."
+            "In src/flask/app.py and src/flask/testing.py, splitting host/port with .partition(':') "
+            "breaks on bracketed IPv6 addresses like 'http://[::1]:8000/' in session_transaction and SERVER_NAME."
         ),
-        affected_file="src/flask/app.py",
-        start_line=600,
-        end_line=660,
+        affected_file="src/flask/testing.py",
+        start_line=140,
+        end_line=220,
         defect_category="logic_error",
-        repro_test_hint="IPv6 SERVER_NAME '[::1]:5000' splits host '[::1]' and port '5000'",
+        repro_test_hint="IPv6 base_url 'http://[::1]:8000/' preserves session cookie across requests",
         repro_test_code=(
-            "from flask import Flask\n\n"
-            "def test_repro_ipv6_server_name():\n"
-            "    app = Flask(__name__)\n"
-            "    app.config['SERVER_NAME'] = '[::1]:5000'\n"
-            "    with app.test_request_context('/'):\n"
-            "        assert app.url_map is not None\n"
+            "import flask\n\n"
+            "def test_repro_ipv6_session_transaction():\n"
+            "    app = flask.Flask(__name__)\n"
+            "    app.secret_key = 'test'\n"
+            "    client = app.test_client()\n"
+            "    @app.get('/')\n"
+            "    def index():\n"
+            "        return str(flask.session.get('value'))\n"
+            "    with client.session_transaction(base_url='http://[::1]:8000/') as sess:\n"
+            "        sess['value'] = 42\n"
+            "    assert client.get('/', base_url='http://[::1]:8000/').text == '42'\n"
         ),
-        existing_test_target="tests/test_basic.py",
+        existing_test_target="tests/test_testing.py",
         held_out_test_code=(
-            "from flask import Flask\n\n"
-            "def test_held_out_ipv6_server_name():\n"
-            "    app = Flask(__name__)\n"
-            "    app.config['SERVER_NAME'] = '[::1]:5000'\n"
-            "    with app.test_request_context('/'):\n"
-            "        assert app.url_map is not None\n"
+            "import flask\n\n"
+            "def test_held_out_ipv6_session():\n"
+            "    app = flask.Flask(__name__)\n"
+            "    app.secret_key = 'held-out'\n"
+            "    client = app.test_client()\n"
+            "    @app.get('/ping')\n"
+            "    def ping():\n"
+            "        return str(flask.session.get('k'))\n"
+            "    with client.session_transaction(base_url='http://[::1]:8080/') as sess:\n"
+            "        sess['k'] = 'ok'\n"
+            "    assert client.get('/ping', base_url='http://[::1]:8080/').text == 'ok'\n"
         ),
     ),
     HistoricalDefectSpec(
@@ -229,26 +242,25 @@ REAL_WORLD_DEFECTS: List[HistoricalDefectSpec] = [
         upstream_pr_url="https://github.com/pallets/click/pull/3902",
         title="Help pages break a line within a hyphenated word",
         description=(
-            "In src/click/_textwrap.py, TextWrapper defaults break_on_hyphens to True, causing "
-            "Click help pages to break lines inside hyphenated option names or words."
+            "In src/click/formatting.py, wrap_text wraps text using TextWrapper with default "
+            "break_on_hyphens=True and break_long_words=True, causing hyphenated words/options to break mid-word."
         ),
-        affected_file="src/click/_textwrap.py",
-        start_line=1,
-        end_line=50,
+        affected_file="src/click/formatting.py",
+        start_line=40,
+        end_line=110,
         defect_category="logic_error",
-        repro_test_hint="TextWrapper does not break inside hyphenated words when wrapping help text",
+        repro_test_hint="click.formatting.wrap_text does not break inside hyphenated words",
         repro_test_code=(
-            "from click._textwrap import TextWrapper\n\n"
+            "from click.formatting import wrap_text\n\n"
             "def test_repro_hyphen_wrap():\n"
-            "    assert TextWrapper(width=20).break_on_hyphens is False\n"
+            "    assert '-\\n' not in wrap_text('Use --very-long-option here', width=20)\n"
         ),
         existing_test_target="tests/test_formatting.py",
         held_out_test_code=(
-            "from click._textwrap import TextWrapper\n\n"
+            "from click.formatting import wrap_text\n\n"
             "def test_held_out_no_break_on_hyphens():\n"
-            "    w = TextWrapper(width=20)\n"
-            "    wrapped = w.wrap('Use --very-long-option here')\n"
-            "    assert any('--very-long-option' in line for line in wrapped)\n"
+            "    lines = wrap_text('Pass --some-hyphenated-flag now', width=20).splitlines()\n"
+            "    assert '--some-hyphenated-flag' in lines\n"
         ),
     ),
 ]
@@ -299,6 +311,8 @@ def _checkout_isolated_copy(source_repo: Path, dest_dir: Path, sha: str) -> None
 
 def _run_in_docker(workspace: Path, image: str, cmd: List[str], timeout: int = 120) -> Dict[str, Any]:
     os.environ["FORGE_DOCKER_IMAGE"] = image
+    if hasattr(get_settings, "cache_clear"):
+        get_settings.cache_clear()
     sbx = DockerSandbox()
     if cmd and cmd[0] == "pytest":
         cmd = ["pytest", "-q", "-o", "addopts=", "-o", "filterwarnings=", "-p", "no:cacheprovider", *cmd[1:]]
@@ -307,7 +321,7 @@ def _run_in_docker(workspace: Path, image: str, cmd: List[str], timeout: int = 1
         run_id=f"p17_eval_{int(time.time())}",
         workspace_path=workspace,
         command=cmd,
-        env={
+        env_vars={
             "PYTHONPATH": "src:." if (workspace / "src").is_dir() else ".",
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -391,7 +405,7 @@ def evaluate_track_a_blind_discovery(repos_root: Path) -> Dict[str, Any]:
 
     discovered = sum(1 for r in defect_results if r["affected_file_discovered"])
     return {
-        "track": "Track A - Blind Discovery",
+        "track": "Track A - Blind Discovery (Static-Only)",
         "defects_evaluated": len(defect_results),
         "affected_files_discovered": discovered,
         "blind_recall": round(discovered / max(1, len(defect_results)), 3),
@@ -400,14 +414,190 @@ def evaluate_track_a_blind_discovery(repos_root: Path) -> Dict[str, Any]:
     }
 
 
+def evaluate_track_a_hybrid_discovery(
+    repos_root: Path,
+    *,
+    provider_name: str = "ollama",
+    model_name: str = "qwen2.5:3b",
+    cloud: bool = False,
+) -> Dict[str, Any]:
+    """Separately labelled hybrid static + model-assisted blind discovery (no ground-truth hints)."""
+    from forge.llm.model_output_contract import extract_json_payload
+    from forge.llm.models import ChatMessage, LLMRequest, MessageRole
+    from forge.llm.routing import resolve_provider_route
+    from forge.workflow.p14_selection import survey_repository_coverage
+
+    route = resolve_provider_route(
+        explicit_provider=provider_name,
+        explicit_model=model_name,
+        cloud=cloud,
+        settings=get_settings(),
+    )
+    if not route.allowed or not route.provider:
+        raise RuntimeError(f"Provider route blocked: {route.reason}")
+    provider = get_provider(provider_name=route.provider, model=route.model)
+
+    def _scan_repo(repo_dir: Path) -> List[Dict[str, Any]]:
+        survey_repository_coverage(repo_dir)
+        py_files = sorted(
+            p for p in repo_dir.rglob("*.py")
+            if "tests/" not in p.as_posix() and "/tests/" not in p.as_posix() and p.is_file()
+        )[:6]
+        validated_findings: List[Dict[str, Any]] = []
+        for pf in py_files:
+            rel = pf.relative_to(repo_dir).as_posix()
+            text = pf.read_text(encoding="utf-8", errors="replace")
+            line_count = len(text.splitlines())
+            snippet = text[:4000]
+            req = LLMRequest(
+                messages=[
+                    ChatMessage(
+                        role=MessageRole.SYSTEM,
+                        content=(
+                            "Audit this Python module for genuine semantic, validation, or API-contract bugs. "
+                            "Return ONLY JSON: {\"findings\": [{\"file_path\": str, \"line\": int, \"symbol\": str, \"title\": str}]}. "
+                            "Return {\"findings\": []} if no clear defect is visible."
+                        ),
+                    ),
+                    ChatMessage(role=MessageRole.USER, content=f"File: {rel}\n```python\n{snippet}\n```"),
+                ],
+                temperature=0.0,
+                max_tokens=400,
+            )
+            try:
+                resp = provider.generate(req)
+                raw = (resp.content or "").strip()
+                payload = extract_json_payload(raw) if raw else {}
+                for item in (payload.get("findings") or []) if isinstance(payload, dict) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    ln = int(item.get("line") or 0)
+                    if item.get("file_path") == rel and 1 <= ln <= line_count:
+                        validated_findings.append(
+                            {
+                                "file_path": rel,
+                                "line": ln,
+                                "symbol": str(item.get("symbol") or ""),
+                                "title": str(item.get("title") or ""),
+                                "classification": "suspected",
+                            }
+                        )
+            except Exception:
+                continue
+        return validated_findings
+
+    defect_results: List[Dict[str, Any]] = []
+    control_results: List[Dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="forge_p17_hybrid_a_") as td:
+        tmp = Path(td)
+        for spec in REAL_WORLD_DEFECTS:
+            repo_dir = tmp / f"hyb_{spec.defect_id}"
+            _checkout_isolated_copy(repos_root / spec.repo_slug.split("/")[-1], repo_dir, spec.pre_fix_sha)
+            t0 = time.monotonic()
+            findings = _scan_repo(repo_dir)
+            matched = any(f["file_path"] == spec.affected_file for f in findings)
+            defect_results.append(
+                {
+                    "defect_id": spec.defect_id,
+                    "repo_slug": spec.repo_slug,
+                    "suspected_findings": len(findings),
+                    "affected_file_discovered": matched,
+                    "elapsed_seconds": round(time.monotonic() - t0, 2),
+                }
+            )
+        for ctrl in NEGATIVE_CONTROLS:
+            repo_dir = tmp / f"hyb_{ctrl.control_id}"
+            _checkout_isolated_copy(repos_root / ctrl.repo_slug.split("/")[-1], repo_dir, ctrl.clean_sha)
+            t0 = time.monotonic()
+            findings = _scan_repo(repo_dir)
+            control_results.append(
+                {
+                    "control_id": ctrl.control_id,
+                    "repo_slug": ctrl.repo_slug,
+                    "suspected_findings": len(findings),
+                    "elapsed_seconds": round(time.monotonic() - t0, 2),
+                }
+            )
+
+    discovered = sum(1 for r in defect_results if r["affected_file_discovered"])
+    return {
+        "track": "Track A - Hybrid Static + Model-Assisted Blind Discovery",
+        "provider": route.provider,
+        "model": route.model,
+        "defects_evaluated": len(defect_results),
+        "affected_files_discovered": discovered,
+        "blind_recall": round(discovered / max(1, len(defect_results)), 3),
+        "defect_results": defect_results,
+        "negative_controls": control_results,
+    }
+
+
+def validate_benchmark_dataset(
+    repos_root: Path,
+    defects: Optional[List[HistoricalDefectSpec]] = None,
+) -> List[Dict[str, Any]]:
+    """Verify every historical case fails on pre_fix_sha (exit 1) and passes on fix_sha (exit 0)."""
+    cases = defects if defects is not None else REAL_WORLD_DEFECTS
+    validations: List[Dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="forge_p17_oracle_") as td:
+        tmp = Path(td)
+        for spec in cases:
+            src_repo = repos_root / spec.repo_slug.split("/")[-1]
+            pre_dir = tmp / f"pre_{spec.defect_id}"
+            fix_dir = tmp / f"fix_{spec.defect_id}"
+            _checkout_isolated_copy(src_repo, pre_dir, spec.pre_fix_sha)
+            _checkout_isolated_copy(src_repo, fix_dir, spec.fix_sha)
+
+            for d in (pre_dir, fix_dir):
+                (d / "tests" / "test_p17_oracle_repro.py").write_text(spec.repro_test_code, encoding="utf-8")
+                (d / "tests" / "test_p17_oracle_held_out.py").write_text(spec.held_out_test_code, encoding="utf-8")
+
+            pre_repro = _run_in_docker(pre_dir, spec.docker_image, ["pytest", "tests/test_p17_oracle_repro.py"])
+            pre_ho = _run_in_docker(pre_dir, spec.docker_image, ["pytest", "tests/test_p17_oracle_held_out.py"])
+            fix_repro = _run_in_docker(fix_dir, spec.docker_image, ["pytest", "tests/test_p17_oracle_repro.py"])
+            fix_ho = _run_in_docker(fix_dir, spec.docker_image, ["pytest", "tests/test_p17_oracle_held_out.py"])
+
+            valid = (
+                pre_repro["exit_code"] == 1
+                and pre_ho["exit_code"] == 1
+                and fix_repro["exit_code"] == 0
+                and fix_ho["exit_code"] == 0
+            )
+            entry = {
+                "defect_id": spec.defect_id,
+                "pre_fix_sha": spec.pre_fix_sha,
+                "fix_sha": spec.fix_sha,
+                "pre_repro_exit": pre_repro["exit_code"],
+                "pre_held_out_exit": pre_ho["exit_code"],
+                "fix_repro_exit": fix_repro["exit_code"],
+                "fix_held_out_exit": fix_ho["exit_code"],
+                "oracle_valid": valid,
+            }
+            validations.append(entry)
+            if not valid:
+                raise ValueError(f"Benchmark oracle validation failed for {spec.defect_id}: {entry}")
+    return validations
+
+
 def evaluate_track_b_model_repair(
     repos_root: Path,
     *,
     provider_name: str = "ollama",
     model_name: str = "qwen2.5:3b",
+    cloud: bool = False,
 ) -> Dict[str, Any]:
-    """Run issue-guided repair with real Ollama model and held-out Docker verification."""
-    provider = get_provider(provider_name=provider_name, model=model_name)
+    """Run issue-guided repair with routed model and held-out Docker verification."""
+    from forge.llm.routing import resolve_provider_route
+
+    route = resolve_provider_route(
+        explicit_provider=provider_name,
+        explicit_model=model_name,
+        cloud=cloud,
+        settings=get_settings(),
+    )
+    if not route.allowed or not route.provider:
+        raise RuntimeError(f"Provider route blocked: {route.reason}")
+    provider = get_provider(provider_name=route.provider, model=route.model)
     results: List[Dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="forge_p17_track_b_") as td:
@@ -417,6 +607,8 @@ def evaluate_track_b_model_repair(
             src_repo = repos_root / spec.repo_slug.split("/")[-1]
             _checkout_isolated_copy(src_repo, repo_dir, spec.pre_fix_sha)
             os.environ["FORGE_DOCKER_IMAGE"] = spec.docker_image
+            if hasattr(get_settings, "cache_clear"):
+                get_settings.cache_clear()
             before_digest = compute_content_manifest_digest(repo_dir)
 
             # 1. Verify held-out test FAILS on pre-fix commit and PASSES on reference fix
@@ -459,49 +651,43 @@ def evaluate_track_b_model_repair(
             t0 = time.monotonic()
             repro = P15ReproductionService(store=store, workspace_root=eval_dir)
             handoff = repro.load_handoff(persisted["run_id"])
-            plans = repro.build_plans(handoff)
             if spec.repro_test_code:
-                repro_name = f"test_p17_issue_repro_{spec.defect_id.replace('-', '_')}.py"
-                matched = [
-                    p for p in plans
-                    if p.plan.command and any(repro_name in a for a in p.plan.command.args)
-                ]
-                if matched:
-                    plans = matched
-                elif not plans:
-                    from forge.reproduction.models import FieldProvenance
-                    from forge.reproduction.planner import ReproductionPlanner, ReproductionStrategy
-                    from forge.reproduction.validator import ReproductionPlanValidator
-                    from forge.workflow.p15_reproduction import P15PlanResult
+                from forge.reproduction.models import FieldProvenance
+                from forge.reproduction.planner import ReproductionPlanner, ReproductionStrategy
+                from forge.reproduction.validator import ReproductionPlanValidator
+                from forge.workflow.p15_reproduction import P15PlanResult
 
-                    rel_repro = f"tests/{repro_name}"
-                    p_obj = ReproductionPlanner().create_plan(
-                        finding_id=handoff.finding_id,
-                        commit_sha=spec.pre_fix_sha,
-                        target_repo=str(eval_dir),
-                        trusted_expected_behavior=spec.repro_test_hint,
-                        expected_behavior_provenance=FieldProvenance.STATIC_ANALYSIS,
-                        command_args=["pytest", "-q", "--tb=short", "-o", "addopts=", "-o", "filterwarnings=", "-p", "no:cacheprovider", rel_repro],
-                        command_env_vars={
-                            "PYTHONPATH": "src:." if (eval_dir / "src").is_dir() else ".",
-                            "PYTHONDONTWRITEBYTECODE": "1",
-                            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-                        },
-                        preferred_strategy=ReproductionStrategy.RUN_SPECIFIC_TEST,
-                        expected_exit_codes=[1],
-                        expected_output_patterns=[r"(?m)^1 failed in [0-9.]+s$"],
-                        strategy_rationale="Issue-guided reproduction test for reported defect.",
+                repro_name = f"test_p17_issue_repro_{spec.defect_id.replace('-', '_')}.py"
+                rel_repro = f"tests/{repro_name}"
+                p_obj = ReproductionPlanner().create_plan(
+                    finding_id=handoff.finding_id,
+                    commit_sha=spec.pre_fix_sha,
+                    target_repo=str(eval_dir),
+                    trusted_expected_behavior=spec.repro_test_hint,
+                    expected_behavior_provenance=FieldProvenance.STATIC_ANALYSIS,
+                    command_args=["pytest", "-q", "--tb=short", "-o", "addopts=", "-o", "filterwarnings=", "-p", "no:cacheprovider", rel_repro],
+                    command_env_vars={
+                        "PYTHONPATH": "src:." if (eval_dir / "src").is_dir() else ".",
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                    },
+                    preferred_strategy=ReproductionStrategy.RUN_SPECIFIC_TEST,
+                    expected_exit_codes=[1],
+                    expected_output_patterns=[r"(?m)^1 failed in [0-9.]+s$"],
+                    strategy_rationale="Authoritative issue-guided reproduction test for reported defect.",
+                )
+                val = ReproductionPlanValidator().validate(p_obj, workspace_path=eval_dir)
+                plans = [
+                    P15PlanResult(
+                        plan=p_obj,
+                        validation=val,
+                        strategy=p_obj.strategy.value,
+                        rationale="Authoritative issue-guided reproduction test.",
+                        executable=bool(getattr(val, "is_valid", True)),
                     )
-                    val = ReproductionPlanValidator().validate(p_obj, workspace_path=eval_dir)
-                    plans = [
-                        P15PlanResult(
-                            plan=p_obj,
-                            validation=val,
-                            strategy=p_obj.strategy.value,
-                            rationale="Issue-guided reproduction test.",
-                            executable=bool(getattr(val, "is_valid", True)),
-                        )
-                    ]
+                ]
+            else:
+                plans = repro.build_plans(handoff)
 
             repair_status = "NO_REPRO_PLAN"
             repro_status = "NO_REPRO_PLAN"
@@ -509,6 +695,7 @@ def evaluate_track_b_model_repair(
             held_out_passed = False
             existing_passed = False
             attempts_used = 0
+            docker_invocations = 0
             error_msg = None
 
             if plans:
@@ -522,7 +709,12 @@ def evaluate_track_b_model_repair(
                     orch = P15RepairOrchestrator(
                         store=store,
                         workspace_root=eval_dir,
-                        budget=P15RepairBudgetConfig(max_attempts=2, request_timeout_seconds=90, command_timeout_seconds=60, total_session_timeout_seconds=180),
+                        budget=P15RepairBudgetConfig(
+                            max_attempts=2,
+                            model_timeout_seconds=120.0,
+                            verification_command_timeout_seconds=120.0,
+                            total_session_timeout_seconds=300.0,
+                        ),
                     )
                     try:
                         sess = orch.run_repair_session(
@@ -537,6 +729,11 @@ def evaluate_track_b_model_repair(
                         )
                         repair_status = sess.status
                         attempts_used = len(sess.attempts)
+                        if sess.attempts and not error_msg:
+                            error_msg = sess.attempts[-1].failure_reason
+                        if sess.final_dossier is not None and sess.final_dossier.before_and_after_results is not None:
+                            ba = sess.final_dossier.before_and_after_results
+                            docker_invocations = ba.baseline_docker_invocations + ba.patched_docker_invocations
                         if sess.final_dossier is not None and sess.final_dossier.candidate_patch is not None:
                             patch_digest = sess.final_dossier.patch_digest
                             if sess.status == "VERIFIED_FIXED":
@@ -582,6 +779,7 @@ def evaluate_track_b_model_repair(
                     "reproduction_status": repro_status,
                     "repair_status": repair_status,
                     "attempts_used": attempts_used,
+                    "docker_invocations": docker_invocations,
                     "patch_digest": patch_digest,
                     "held_out_passed": held_out_passed,
                     "existing_tests_passed": existing_passed,

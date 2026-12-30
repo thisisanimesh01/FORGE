@@ -360,6 +360,7 @@ def _run_unified_cli(
         validate_target,
     )
     from forge.llm.factory import get_provider, LLMUnavailableError
+    from forge.llm.factory import get_provider
     from forge.llm.routing import resolve_provider_route
     from forge.workflow.p14_selection import (
         CandidateFinding,
@@ -6009,6 +6010,7 @@ def contribution_monitor(
     import json as _json
     import uuid
 
+    from forge.llm.factory import get_provider
     from forge.llm.routing import resolve_provider_route
     from forge.publication.contribution_orchestrator import ContributionOrchestrator
     from forge.publication.contribution_plan import ContributionAuthorization, ScopedContributionPolicy

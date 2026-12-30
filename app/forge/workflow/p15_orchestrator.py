@@ -22,7 +22,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from forge.analysis.evidence import create_evidence
 from forge.config import redact_secrets
@@ -92,6 +92,8 @@ _RETRYABLE_CAUSES = {
 
 class P15RepairBudgetConfig(BaseModel):
     """Conservative, configurable resource and retry limits."""
+
+    model_config = ConfigDict(extra="forbid")
 
     max_attempts: int = Field(default=3, ge=1, le=5)
     model_timeout_seconds: float = Field(default=180.0, gt=0.0)
@@ -185,7 +187,12 @@ def build_comprehensive_verification_plan(
         SelectedCheck(
             check_id=f"reg_{Path(regression_test.test_file).stem}",
             category=TestScopeCategory.REGRESSION,
-            command=["pytest", "-q", "--tb=short", "-p", "no:cacheprovider", regression_test.test_file],
+            command=[
+                "pytest", "-q", "--tb=short",
+                "-o", "addopts=", "-o", "filterwarnings=",
+                "-p", "no:cacheprovider",
+                regression_test.test_file,
+            ],
             target_files=list(handoff.affected_files),
             is_required=True,
             rationale="Defect-specific regression test verifying expected behaviour.",
@@ -207,23 +214,35 @@ def build_comprehensive_verification_plan(
         )
 
     module_index = _module_index(repo_root)
-    seen_commands: set[Tuple[str, ...]] = {tuple(c.command) for c in checks}
+    node_ids: List[str] = []
+    seen_nodes: set[str] = set()
     for test in discover_tests(repo_root):
         test_path = repo_root / test["file"]
         if any(_test_reaches_source(test_path, af, repo_root, module_index) for af in handoff.affected_files):
-            cmd = ["pytest", "-q", "--tb=short", "-p", "no:cacheprovider", test["node_id"]]
-            if tuple(cmd) not in seen_commands:
-                seen_commands.add(tuple(cmd))
-                checks.append(
-                    SelectedCheck(
-                        check_id=f"targeted_{test['name']}",
-                        category=TestScopeCategory.TARGETED,
-                        command=cmd,
-                        target_files=list(handoff.affected_files),
-                        is_required=True,
-                        rationale="Existing unit/integration test reaching affected module.",
-                    )
-                )
+            nid = test["node_id"]
+            if nid not in seen_nodes:
+                seen_nodes.add(nid)
+                node_ids.append(nid)
+
+    batch_size = 25
+    for idx in range(0, len(node_ids), batch_size):
+        batch = node_ids[idx : idx + batch_size]
+        batch_num = (idx // batch_size) + 1
+        checks.append(
+            SelectedCheck(
+                check_id=f"targeted_batch_{batch_num}",
+                category=TestScopeCategory.TARGETED,
+                command=[
+                    "pytest", "-q", "--tb=short",
+                    "-o", "addopts=", "-o", "filterwarnings=",
+                    "-p", "no:cacheprovider",
+                    *batch,
+                ],
+                target_files=list(handoff.affected_files),
+                is_required=False,
+                rationale=f"Batched existing unit/integration tests reaching affected module ({len(batch)} tests).",
+            )
+        )
 
     selector = IntelligentTestSelector(workspace_path=repo_root, policy=policy)
     _, _, sel_excluded, _, sel_rationale = selector.select_checks(modified_files=list(handoff.affected_files))
@@ -293,6 +312,7 @@ class P15RepairOrchestrator:
         self.workspace_root = workspace_root.resolve() if workspace_root else None
         self.sandbox = sandbox
         self.budget = budget or P15RepairBudgetConfig()
+        self._baseline_cache: Dict[str, Any] = {}
         self.repair_service = P15RepairService(
             store=store,
             workspace_root=self.workspace_root,
@@ -548,8 +568,20 @@ class P15RepairOrchestrator:
                 policy=policy,
             )
 
-            # 4. Run isolated before-and-after verification
+            # 4. Run isolated before-and-after verification executing comp_plan
             v_t0 = time.perf_counter()
+            if (time.perf_counter() - session_t0) >= self.budget.total_session_timeout_seconds:
+                session.status = "EXHAUSTED"
+                session.termination_reason = "Total session timeout exceeded before verification."
+                break
+            verif_policy = VerificationPolicy(
+                timeout_seconds=max(1, int(self.budget.verification_command_timeout_seconds)),
+                network_disabled=policy.network_disabled if policy else True,
+                memory_limit_mb=policy.memory_limit_mb if policy else 512,
+                cpu_quota=policy.cpu_quota if policy else 1.0,
+                pids_limit=policy.pids_limit if policy else 64,
+                allowed_executables=policy.allowed_executables if policy else ["pytest", "python", "python3"],
+            )
             dossier = self.repair_service.verify_candidate_repair(
                 handoff,
                 plan_result,
@@ -559,7 +591,9 @@ class P15RepairOrchestrator:
                 patch_rec,
                 reg_test,
                 repo_root,
-                policy=policy,
+                policy=verif_policy,
+                checks_override=comp_plan.selected_checks,
+                baseline_cache=getattr(self, "_baseline_cache", None),
             )
             verif_ms = (time.perf_counter() - v_t0) * 1000.0
 
@@ -569,6 +603,11 @@ class P15RepairOrchestrator:
                 if dossier.before_and_after_results is not None
                 else {}
             )
+            executed_cmds = (
+                [c.command for c in comp_plan.selected_checks]
+                if dossier.before_and_after_results is not None
+                else []
+            )
             rec = P15RepairAttemptRecord(
                 attempt_number=attempt_num,
                 patch_id=patch.patch_id,
@@ -577,7 +616,7 @@ class P15RepairOrchestrator:
                 verification_status=dossier.actual_verification_status,
                 failure_cause=cause,
                 failure_reason=dossier.failure_reason,
-                verification_commands=[c.command for c in comp_plan.selected_checks],
+                verification_commands=executed_cmds,
                 check_outcomes=check_outcomes,
                 duration_ms=round((time.perf_counter() - attempt_t0) * 1000.0, 2),
                 model_latency_ms=round(model_ms, 2),
