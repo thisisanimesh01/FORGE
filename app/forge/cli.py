@@ -203,17 +203,31 @@ def inspect_path(
         typer.echo("")
         typer.echo(result.to_markdown())
         typer.echo("")
+    if not result.completed:
+        raise typer.Exit(code=1)
 
 
-def _verify_provider_model_available(provider: Any, settings: Any) -> None:
+def _verify_provider_model_available(
+    provider: Any,
+    settings: Any,
+    *,
+    provider_name: Optional[str] = None,
+    model: Optional[str] = None,
+) -> None:
     """Verify the configured provider and model are actually usable."""
     from forge.diagnostics import check_llm_provider
     from forge.llm.openai import OpenAICompatibleProvider
     from forge.llm.provider import LLMUnavailableError
 
-    provider_name = getattr(settings, "llm_provider", None) or "fake"
-    if isinstance(provider, OpenAICompatibleProvider) and provider_name == "ollama":
-        check = check_llm_provider(settings)
+    effective_provider = (provider_name or getattr(settings, "llm_provider", None) or "fake").lower().strip()
+    if isinstance(provider, OpenAICompatibleProvider) and effective_provider == "ollama":
+        effective_model = model or getattr(provider, "model_name", None) or getattr(settings, "llm_model", None)
+        check_settings = settings
+        if hasattr(settings, "model_copy"):
+            check_settings = settings.model_copy(
+                update={"llm_provider": "ollama", "llm_model": effective_model}
+            )
+        check = check_llm_provider(check_settings)
         if not check.is_healthy:
             raise LLMUnavailableError(
                 f"Configured Ollama model is unavailable: {check.message}"
@@ -223,6 +237,38 @@ def _verify_provider_model_available(provider: Any, settings: Any) -> None:
         raise LLMUnavailableError(
             f"Provider '{type(provider).__name__}' is not available"
         )
+
+
+def _authorized_fallback_candidates(
+    route: Any,
+    *,
+    explicit_provider: Optional[str],
+    local_only: bool,
+    cloud: bool,
+    settings: Any,
+    exclude: Optional[set] = None,
+) -> List[str]:
+    """Return remaining authorized fallback provider names from ``route.fallback_order``."""
+    from forge.llm.routing import CLOUD_PROVIDERS, LOCAL_PROVIDERS, _cloud_authorized
+
+    if explicit_provider and len(getattr(route, "fallback_order", []) or []) <= 1:
+        return []
+    cloud_ok = _cloud_authorized(settings, cloud)
+    excluded = set(exclude or ())
+    if route.provider:
+        excluded.add(route.provider)
+    candidates: List[str] = []
+    for raw_name in getattr(route, "fallback_order", []) or []:
+        name = (raw_name or "").strip().lower()
+        if not name or name in excluded:
+            continue
+        if name in CLOUD_PROVIDERS and (local_only or not cloud_ok):
+            continue
+        if name not in LOCAL_PROVIDERS and name not in CLOUD_PROVIDERS:
+            continue
+        candidates.append(name)
+        excluded.add(name)
+    return candidates
 
 
 def _provider_model_label(provider: Any) -> Optional[str]:
@@ -351,6 +397,7 @@ def _run_unified_cli(
     from forge.repository import (
         acquire_repository,
         cleanup_repository,
+        cleanup_stale_session_workspaces,
         detect_repository,
         get_incremental_index,
         load_instruction_files,
@@ -426,18 +473,60 @@ def _run_unified_cli(
 
     use_model = (not no_llm) and (not static_only) and route.allowed
     resolved_provider = None
+    active_provider_name: Optional[str] = route.provider
+    fallback_info: Optional[Dict[str, str]] = None
     if use_model:
-        try:
-            resolved_provider = get_provider(provider_name=route.provider, model=route.model)
-            _verify_provider_model_available(resolved_provider, settings)
-        except LLMUnavailableError as exc:
-            message = redact_secrets(str(exc))
+        from forge.llm.routing import resolve_model_for_provider
+
+        tried_providers: set = set()
+        candidates_to_try = [route.provider] if route.provider else []
+        candidates_to_try.extend(
+            _authorized_fallback_candidates(
+                route,
+                explicit_provider=provider,
+                local_only=local_only,
+                cloud=cloud,
+                settings=settings,
+            )
+        )
+        last_exc: Optional[Exception] = None
+        for idx, cand_name in enumerate(candidates_to_try):
+            if not cand_name:
+                continue
+            tried_providers.add(cand_name)
+            cand_model = route.model if idx == 0 else resolve_model_for_provider(cand_name)
+            try:
+                cand_provider = get_provider(provider_name=cand_name, model=cand_model)
+                _verify_provider_model_available(
+                    cand_provider,
+                    settings,
+                    provider_name=cand_name,
+                    model=cand_model,
+                )
+                resolved_provider = cand_provider
+                active_provider_name = cand_name
+                if idx > 0 and route.provider:
+                    fallback_info = {
+                        "original_provider": route.provider,
+                        "provider_used": cand_name,
+                        "reason": redact_secrets(str(last_exc)) if last_exc else "primary provider unavailable",
+                    }
+                break
+            except LLMUnavailableError as exc:
+                last_exc = exc
+        if resolved_provider is None:
+            message = redact_secrets(str(last_exc)) if last_exc else "No authorized model provider available"
             typer.secho(
                 f"LLM model unavailable: {message}",
                 fg=typer.colors.RED,
                 err=True,
             )
             raise typer.Exit(code=1) from None
+
+    try:
+        cleanup_stale_session_workspaces(settings.workspace_dir)
+    except Exception:
+        pass
 
     try:
         acquired = acquire_repository(path, allow_local=True)
@@ -480,7 +569,10 @@ def _run_unified_cli(
             or intel.package_directories
         )
         dependency_evidence = bool(intel.configuration_files)
-        test_infrastructure = bool(getattr(intel, "test_directories", []))
+        test_infrastructure = bool(
+            getattr(intel, "has_test_infrastructure", False)
+            or getattr(intel, "test_directories", [])
+        )
 
         analysis_mode = "model-backed" if (use_model and resolved_provider is not None) else "static-only"
 
@@ -526,6 +618,7 @@ def _run_unified_cli(
         # 2. Model-derived findings (only after model output contract
         #    validation and repo grounding succeeded).
         model_invocation: Optional[Dict[str, Any]] = None
+        model_execution_failed = False
         if use_model and resolved_provider is not None:
             try:
                 model_invocation = _invoke_model_for_repo(
@@ -541,8 +634,65 @@ def _run_unified_cli(
                     fg=typer.colors.RED,
                     err=True,
                 )
-                model_invocation = None
+                from forge.llm.fake import FakeLLMProvider
+                from forge.llm.routing import resolve_model_for_provider
+
+                fallback_candidates = _authorized_fallback_candidates(
+                    route,
+                    explicit_provider=provider,
+                    local_only=local_only,
+                    cloud=cloud,
+                    settings=settings,
+                    exclude=tried_providers,
+                )
+                fallback_succeeded = False
+                for fb_name in fallback_candidates:
+                    tried_providers.add(fb_name)
+                    fb_model = resolve_model_for_provider(fb_name)
+                    try:
+                        fb_provider = get_provider(provider_name=fb_name, model=fb_model)
+                        _verify_provider_model_available(
+                            fb_provider,
+                            settings,
+                            provider_name=fb_name,
+                            model=fb_model,
+                        )
+                        model_invocation = _invoke_model_for_repo(
+                            fb_provider,
+                            repo_map,
+                            path,
+                            repo_root=acquired.workspace_path,
+                        )
+                        orig_name = active_provider_name or type(resolved_provider).__name__
+                        resolved_provider = fb_provider
+                        active_provider_name = fb_name
+                        fallback_info = {
+                            "original_provider": orig_name,
+                            "provider_used": fb_name,
+                            "reason": message,
+                        }
+                        fallback_succeeded = True
+                        break
+                    except Exception:
+                        continue
+                if not fallback_succeeded:
+                    model_execution_failed = True
+                    model_invocation = {
+                        "provider": type(resolved_provider).__name__,
+                        "model": _provider_model_label(resolved_provider),
+                        "execution": "mock" if isinstance(resolved_provider, FakeLLMProvider) else "genuine",
+                        "invoked": True,
+                        "success": False,
+                        "contract_valid": False,
+                        "error": message,
+                        "findings": [],
+                        "rejected": [],
+                    }
             if model_invocation is not None:
+                if fallback_info is not None:
+                    model_invocation["degraded"] = True
+                    model_invocation["fallback_from"] = fallback_info["original_provider"]
+                    model_invocation["provider_used"] = fallback_info["provider_used"]
                 if not model_invocation.get("success"):
                     typer.secho(
                         "Model-backed analysis produced no usable model response",
@@ -811,7 +961,7 @@ def _run_unified_cli(
             resource_limits=resource_limits,
             warnings=warnings,
             duration_seconds=time.time() - start_time,
-            completed=True,
+            completed=not model_execution_failed,
             run_id=f"run_{int(start_time)}",
             model_provider=_provider_model_label(resolved_provider) if resolved_provider is not None else None,
             model_invocation=model_invocation,
@@ -843,7 +993,25 @@ def _run_unified_cli(
                     AnalysisWarning(message="Model unavailable; degraded to static-only analysis")
                 )
         else:
-            if model_invocation is not None and model_invocation.get("success"):
+            if fallback_info is not None:
+                result.warnings.append(
+                    AnalysisWarning(
+                        message=(
+                            f"Degraded execution: primary provider '{fallback_info['original_provider']}' failed "
+                            f"({fallback_info['reason']}); used authorized fallback '{fallback_info['provider_used']}'"
+                        ),
+                        level="warning",
+                    )
+                )
+            if model_execution_failed:
+                err_detail = (model_invocation or {}).get("error") or "provider execution failed"
+                result.warnings.append(
+                    AnalysisWarning(
+                        message=f"Model-backed analysis failed: {err_detail}",
+                        level="error",
+                    )
+                )
+            elif model_invocation is not None and model_invocation.get("success"):
                 result.warnings.append(
                     AnalysisWarning(
                         message=(
@@ -1558,6 +1726,7 @@ def inspect(
     from forge.repository import (
         acquire_repository,
         cleanup_repository,
+        cleanup_stale_session_workspaces,
         detect_repository,
         build_symbol_index,
         load_instruction_files,
@@ -1614,6 +1783,7 @@ def investigate(
     from forge.repository import (
         acquire_repository,
         cleanup_repository,
+        cleanup_stale_session_workspaces,
         detect_repository,
         build_symbol_index,
         load_instruction_files,

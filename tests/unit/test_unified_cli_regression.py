@@ -111,3 +111,107 @@ def test_invalid_target_fails_closed(tmp_path):
     res = runner.invoke(app, ["inspect-path", str(tmp_path / "does-not-exist")])
     assert res.exit_code != 0
     assert "Invalid target" in (res.stdout + res.stderr)
+
+
+def test_explicit_unavailable_ollama_model_exits_nonzero(tmp_path, monkeypatch):
+    """Explicit --provider ollama with an unavailable model must exit nonzero even if default is fake."""
+    monkeypatch.setenv("FORGE_LLM_PROVIDER", "fake")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:9")
+    repo = tmp_path / "repo"
+    _write(repo / "mod.py", "def a():\n    pass\n")
+    res = runner.invoke(
+        app,
+        ["inspect-path", str(repo), "--provider", "ollama", "--model", "nonexistent:latest", "--local-only"],
+    )
+    assert res.exit_code != 0
+    assert "unavailable" in (res.stdout + res.stderr).lower()
+
+
+def test_provider_http_404_exits_nonzero_and_preserves_valid_json(tmp_path, monkeypatch):
+    """Runtime HTTP 404 from provider exits nonzero, marks completed=False, and keeps valid JSON."""
+    from forge.llm.openai import OpenAICompatibleProvider
+
+    monkeypatch.setenv("FORGE_LLM_PROVIDER", "fake")
+    repo = tmp_path / "repo"
+    _write(repo / "mod.py", "def broken(:\n    pass\n")
+
+    class _Failing404Provider(OpenAICompatibleProvider):
+        def __init__(self):
+            super().__init__(api_base="http://127.0.0.1:11434/v1", model="missing:latest")
+
+        def is_available(self) -> bool:
+            return True
+
+        def generate(self, request):
+            raise RuntimeError("Unexpected HTTP status 404 from LLM provider: model not found")
+
+    monkeypatch.setattr("forge.cli._verify_provider_model_available", lambda *a, **kw: None)
+    monkeypatch.setattr("forge.llm.factory.get_provider", lambda provider_name=None, model=None: _Failing404Provider())
+
+    res = runner.invoke(app, ["inspect-path", str(repo), "--provider", "ollama", "--model", "missing:latest", "--json"])
+    assert res.exit_code != 0
+    data = json.loads(res.stdout)
+    assert data["completed"] is False
+    assert data["files_analyzed"] == 1
+    assert len(data["findings"]) == 1  # Static syntax finding preserved
+    assert data["model_invocation"]["success"] is False
+    assert "404" in data["model_invocation"]["error"]
+
+
+def test_provider_timeout_exits_nonzero_with_partial_static_json(tmp_path, monkeypatch):
+    """Provider timeout exits nonzero, marks completed=False, and preserves static results."""
+    monkeypatch.setenv("FORGE_LLM_PROVIDER", "fake")
+    repo = tmp_path / "repo"
+    _write(repo / "mod.py", "def a():\n    return 1\n")
+
+    class _TimeoutProvider:
+        model_name = "slow-model"
+
+        def is_available(self) -> bool:
+            return True
+
+        def generate(self, request):
+            raise TimeoutError("Provider request timed out after 60s")
+
+    monkeypatch.setattr("forge.llm.factory.get_provider", lambda provider_name=None, model=None: _TimeoutProvider())
+    res = runner.invoke(app, ["inspect-path", str(repo), "--json"])
+    assert res.exit_code != 0
+    data = json.loads(res.stdout)
+    assert data["completed"] is False
+    assert data["files_analyzed"] == 1
+    assert data["model_invocation"]["success"] is False
+    assert "timed out" in data["model_invocation"]["error"].lower()
+
+
+def test_static_only_operation_exits_zero(tmp_path, monkeypatch):
+    """Explicit --static-only exits 0 and does not invoke a model."""
+    monkeypatch.setenv("FORGE_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:9")
+    repo = tmp_path / "repo"
+    _write(repo / "mod.py", "def a():\n    pass\n")
+    res = runner.invoke(app, ["inspect-path", str(repo), "--static-only", "--json"])
+    assert res.exit_code == 0, f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    data = json.loads(res.stdout)
+    assert data["completed"] is True
+    assert data["analysis_mode"] == "static-only"
+    assert data["model_invocation"] is None
+
+
+def test_authorized_fallback_reports_provider_used_and_degradation(tmp_path, monkeypatch):
+    """When primary local provider is unavailable, authorized fallback succeeds and reports degradation."""
+    monkeypatch.setenv("FORGE_LLM_PROVIDER", "fake")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:9")
+    repo = tmp_path / "repo"
+    _write(repo / "mod.py", "def a():\n    pass\n")
+    res = runner.invoke(
+        app,
+        ["inspect-path", str(repo), "--fallback-order", "ollama,fake", "--local-only", "--json"],
+    )
+    assert res.exit_code == 0, f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+    data = json.loads(res.stdout)
+    assert data["completed"] is True
+    assert data["model_provider"] == "forge-fake-model"
+    assert data["model_invocation"]["degraded"] is True
+    assert data["model_invocation"]["fallback_from"] == "ollama"
+    assert data["model_invocation"]["provider_used"] == "fake"
+    assert any("degraded" in w["message"].lower() and "fake" in w["message"].lower() for w in data["warnings"])

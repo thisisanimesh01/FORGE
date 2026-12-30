@@ -83,7 +83,13 @@ class DockerSandbox:
         healthy, _ = self.check_health()
         return healthy
 
-    def check_health(self, *, use_cache: bool = True) -> Tuple[bool, str]:
+    def check_health(
+        self,
+        *,
+        use_cache: bool = True,
+        max_attempts: int = 3,
+        backoff_seconds: float = 0.5,
+    ) -> Tuple[bool, str]:
         """Verify Docker executable, daemon status, socket permissions, and local sandbox image availability."""
         if not self.docker_binary:
             return False, "Docker binary not found in PATH"
@@ -99,47 +105,75 @@ class DockerSandbox:
                             self.image_digest = digest
                         return ok, msg
 
-        try:
-            res = subprocess.run(
-                [self.docker_binary, "info", "--format", "{{.ServerVersion}}"],
-                capture_output=True,
-                text=True,
-                timeout=15.0,
-            )
-            if res.returncode != 0:
-                err_msg = res.stderr.strip() or "Docker daemon not responding"
-                low_err = err_msg.lower()
-                if "permission denied" in low_err:
-                    return False, f"Docker socket permission denied: {err_msg}"
-                elif "cannot connect" in low_err or "is the docker daemon running" in low_err:
-                    return False, f"Docker daemon not running: {err_msg}"
-                return False, f"Docker daemon unavailable: {err_msg}"
-            version = res.stdout.strip()
-
-            # Check if sandbox image is cached locally in Docker daemon and capture immutable ID
-            image_digest = ""
+        attempts = max(1, int(max_attempts))
+        last_error = "Docker daemon unavailable"
+        version = ""
+        for attempt in range(attempts):
             try:
-                img_res = subprocess.run(
-                    [self.docker_binary, "image", "inspect", "--format", "{{.Id}}", self.docker_image],
+                res = subprocess.run(
+                    [self.docker_binary, "info", "--format", "{{.ServerVersion}}"],
                     capture_output=True,
                     text=True,
                     timeout=15.0,
                 )
-                if img_res.returncode != 0:
-                    return False, f"Docker daemon reachable (Version: {version}), but sandbox image '{self.docker_image}' is not in local cache (run 'docker pull {self.docker_image}')"
-                image_digest = img_res.stdout.strip()
-                self.image_digest = image_digest
-            except Exception:
-                pass
+                if res.returncode == 0:
+                    version = res.stdout.strip()
+                    break
+                err_msg = res.stderr.strip() or "Docker daemon not responding"
+                low_err = err_msg.lower()
+                if "permission denied" in low_err:
+                    return False, f"Docker socket permission denied: {err_msg}"
+                transient = any(
+                    tok in low_err
+                    for tok in (
+                        "cannot connect",
+                        "is the docker daemon running",
+                        "connection refused",
+                        "connection reset",
+                        "eof",
+                        "timeout",
+                        "not responding",
+                    )
+                )
+                if not transient:
+                    return False, f"Docker daemon unavailable: {err_msg}"
+                last_error = (
+                    f"Docker daemon not running: {err_msg}"
+                    if ("cannot connect" in low_err or "is the docker daemon running" in low_err)
+                    else f"Docker daemon unavailable: {err_msg}"
+                )
+            except subprocess.TimeoutExpired:
+                last_error = "Docker info check timed out"
+            except Exception as e:
+                return False, f"Docker health check failed: {e}"
 
-            msg = f"Docker daemon reachable (Version: {version}, Image: {self.docker_image})"
-            with _HEALTH_CACHE_LOCK:
-                _HEALTH_CACHE[cache_key] = (time.monotonic(), True, msg, image_digest)
-            return True, msg
+            if attempt < attempts - 1 and backoff_seconds > 0:
+                time.sleep(backoff_seconds * (attempt + 1))
+        else:
+            return False, last_error
+
+        # Check if sandbox image is cached locally in Docker daemon and capture immutable ID
+        image_digest = ""
+        try:
+            img_res = subprocess.run(
+                [self.docker_binary, "image", "inspect", "--format", "{{.Id}}", self.docker_image],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            if img_res.returncode != 0:
+                return False, f"Docker daemon reachable (Version: {version}), but sandbox image '{self.docker_image}' is not in local cache (run 'docker pull {self.docker_image}')"
+            image_digest = img_res.stdout.strip()
+            self.image_digest = image_digest
         except subprocess.TimeoutExpired:
-            return False, "Docker info check timed out"
+            return False, f"Docker image inspect timed out for '{self.docker_image}'"
         except Exception as e:
-            return False, f"Docker health check failed: {e}"
+            return False, f"Docker image inspect failed for '{self.docker_image}': {e}"
+
+        msg = f"Docker daemon reachable (Version: {version}, Image: {self.docker_image})"
+        with _HEALTH_CACHE_LOCK:
+            _HEALTH_CACHE[cache_key] = (time.monotonic(), True, msg, image_digest)
+        return True, msg
 
     def build_docker_arguments(
         self,

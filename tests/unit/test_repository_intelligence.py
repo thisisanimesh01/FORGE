@@ -123,3 +123,64 @@ def test_context_budgeting_truncation(mock_python_repo):
     prompt_truncated = build_context_prompt(repo_map, max_char_budget=200)
     assert "[TRUNCATED: Context exceeded character budget of 200]" in prompt_truncated
     assert len(prompt_truncated) <= 300
+
+
+def test_detect_pytest_style_testing_layout(tmp_path):
+    """Detect test infrastructure in pytest-style testing/ and nested packages."""
+    repo = tmp_path / "pytest_like"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nname = "pytest-like"\n')
+    (repo / "tox.ini").write_text("[testenv]\ncommands = pytest\n")
+    src = repo / "src" / "_pytest"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text("")
+    (src / "main.py").write_text("def run():\n    return 0\n")
+
+    testing = repo / "testing"
+    testing.mkdir()
+    (testing / "conftest.py").write_text("import pytest\n")
+    (testing / "test_config.py").write_text("def test_ini():\n    assert True\n")
+
+    nested = repo / "pkg" / "tests"
+    nested.mkdir(parents=True)
+    (nested / "__init__.py").write_text("")
+    (nested / "test_nested.py").write_text("def test_nested():\n    assert True\n")
+
+    intel = detect_repository(repo)
+    assert intel.has_test_infrastructure is True
+    assert "testing" in intel.test_directories
+    assert "pkg/tests" in intel.test_directories
+
+
+def test_detect_testpaths_and_setup_cfg(tmp_path):
+    """Detect test infrastructure from pyproject.toml testpaths and setup.cfg."""
+    repo = tmp_path / "custom_testpaths"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "custom"\n[tool.pytest.ini_options]\ntestpaths = ["custom_specs"]\n'
+    )
+    (repo / "setup.cfg").write_text("[tool:pytest]\naddopts = -q\n")
+    specs = repo / "custom_specs"
+    specs.mkdir()
+    (specs / "spec_runner.py").write_text("def test_spec():\n    assert 1 == 1\n")
+
+    intel = detect_repository(repo)
+    assert intel.has_test_infrastructure is True
+    assert "custom_specs" in intel.test_directories
+
+
+def test_detect_repository_without_tests(tmp_path):
+    """A repository without test evidence (even with an empty tests/ dir) reports false."""
+    repo = tmp_path / "no_tests"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text('[project]\nname = "no-tests"\n')
+    (repo / "setup.cfg").write_text("[metadata]\nname = no-tests\n")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.py").write_text("def main():\n    return 42\n")
+    # Empty directory named tests/ without any test files, functions, or config
+    (repo / "tests").mkdir()
+    (repo / "tests" / "README.txt").write_text("placeholder\n")
+
+    intel = detect_repository(repo)
+    assert intel.has_test_infrastructure is False
+    assert intel.test_directories == []
