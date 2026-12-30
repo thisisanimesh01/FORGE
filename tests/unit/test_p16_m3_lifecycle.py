@@ -669,3 +669,107 @@ def test_lifecycle_closed_merged_deadline_and_rejected_remediation(tmp_path: Pat
     )
     assert res_f.stage == LifecycleStage.BLOCKED
     assert "rejected" in (res_f.stop_reason or "").lower()
+
+
+def test_model_backed_lifecycle_provider_and_pr_description(tmp_path: Path) -> None:
+    import json as _json
+    from forge.llm.models import LLMResponse
+
+    class _FakeLLM:
+        def generate(self, req):
+            return LLMResponse(
+                content=_json.dumps(
+                    {
+                        "unified_diff": "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,3 @@\n def add(a, b):\n+    \"\"\"Return sum.\"\"\"\n     return a + b\n",
+                        "commit_message": "docs: add docstring",
+                        "extra_test_file": None,
+                        "extra_test_code": None,
+                        "summary": "Added docstring via model",
+                    }
+                ),
+                model="fake-qwen",
+            )
+
+    repo = tmp_path / "repo"
+    head = _init_repo(repo)
+    store = ForgeStore(db_path=tmp_path / "forge.sqlite3")
+    dossier, elig = _verified_artifacts(repo, head, store)
+    # Verify PR description clarifies failing-assertion expected_behavior
+    bad_exp_dossier = dossier.model_copy(
+        update={
+            "repair_strategy": dossier.repair_strategy.model_copy(
+                update={"expected_behavior": "Test tests/test_calc.py::test_add fails at its assertion"}
+            )
+        }
+    )
+    plan = build_contribution_plan(eligibility=elig, dossier=bad_exp_dossier)
+    assert "fails at its assertion" not in plan.proposed_pr_body
+    assert "intended contract" in plan.proposed_pr_body
+
+    auth = ContributionAuthorization(
+        approval_id="appr_model",
+        plan_id=plan.plan_id,
+        plan_digest=plan.plan_digest,
+        account_login="octocat",
+        upstream_full_name="octocat/demo",
+        approver_identity="animesh@local",
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+    )
+    contrib_sess = ContributionSession(
+        session_id="csess_m",
+        run_id=plan.run_id,
+        finding_id=plan.finding_id,
+        plan=plan,
+        stage=ContributionStage.HANDOFF_READY,
+        fork_owner="octocat",
+        fork_repo="demo",
+        branch_name=plan.branch_name,
+        commit_sha="c1",
+        pr_number=33,
+        pr_url="https://github.com/octocat/demo/pull/33",
+        pr_head_sha="c1",
+    )
+    st = {"head": "c1"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/user":
+            return httpx.Response(200, json={"login": "octocat"})
+        if p == "/repos/octocat/demo/pulls/33":
+            return httpx.Response(200, json={"state": "open", "merged": False, "base": {"ref": "main"}, "head": {"sha": st["head"]}})
+        if p.endswith("/check-runs"):
+            conc = "failure" if st["head"] == "c1" else "success"
+            return httpx.Response(
+                200,
+                json={"check_runs": [{"id": 1, "name": "ci/pytest", "head_sha": st["head"], "status": "completed", "conclusion": conc, "output": {"summary": "AssertionError in calc.py"}}]},
+            )
+        if p.endswith("/status"):
+            return httpx.Response(200, json={"sha": st["head"], "statuses": []})
+        if p == "/repos/octocat/demo/actions/runs":
+            return httpx.Response(200, json={"workflow_runs": []})
+        if p.endswith("/protection"):
+            return httpx.Response(200, json={"required_status_checks": {"contexts": ["ci/pytest"]}})
+        if p.endswith("/reviews") or p.endswith("/comments"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(404, json={})
+
+    orch = ContributionLifecycleOrchestrator(store=store, inspector=_make_simulated_gh(handler), sandbox=_LocalFakeSandbox())
+    life = orch.start_or_resume_session(contribution_session=contrib_sess, budgets=LifecycleBudgets(poll_interval_seconds=0.0))
+
+    def _push(ws, sess, sha):
+        st["head"] = sha
+        return sha
+
+    res = orch.run_lifecycle(
+        lifecycle=life,
+        contribution_session=contrib_sess,
+        dossier=bad_exp_dossier,
+        repo_root=repo,
+        authorization=auth,
+        llm_provider=_FakeLLM(),
+        provider_name="ollama",
+        model_name="qwen2.5:3b",
+        push_transport_override=_push,
+    )
+    assert res.stage == LifecycleStage.READY_FOR_FINAL_REVIEW
+    assert res.followup_commits[0].provenance == "model:ollama:qwen2.5:3b"

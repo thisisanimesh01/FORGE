@@ -379,7 +379,7 @@ class P15PlanBuilder:
         for node_id, expected_assertion in matching_tests:
             escaped_failure = rf"FAILED\s+{re.escape(node_id)}\s+-"
             command_args = [
-                "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", node_id,
+                "pytest", "-q", "--tb=short", "-o", "addopts=", "-o", "filterwarnings=", "-p", "no:cacheprovider", node_id,
             ]
             expected_behavior = (
                 f"Test {node_id} fails at its assertion invoking {file_path}"
@@ -392,7 +392,7 @@ class P15PlanBuilder:
                 expected_behavior_provenance=FieldProvenance.STATIC_ANALYSIS,
                 command_args=command_args,
                 command_env_vars={
-                    "PYTHONPATH": ".",
+                    "PYTHONPATH": "src:." if (self.workspace_root / "src").is_dir() else ".",
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
                 },

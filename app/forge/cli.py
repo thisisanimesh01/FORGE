@@ -5997,6 +5997,11 @@ def contribution_monitor(
     approve_plan_digest: Optional[str] = typer.Option(None, "--approve-digest", help="Explicit SHA-256 plan digest approval"),
     approver: str = typer.Option("operator@local", "--approver", help="Operator identity for explicit approval"),
     allow_comments: bool = typer.Option(False, "--allow-comments", help="Allow authorized review reply comments"),
+    provider: Optional[str] = typer.Option(None, "--provider", help="Explicit LLM provider (ollama/gemini/groq/deepseek)"),
+    model: Optional[str] = typer.Option(None, "--model", help="Explicit model name"),
+    local_only: bool = typer.Option(False, "--local-only", help="Restrict model routing to local providers"),
+    cloud: bool = typer.Option(False, "--cloud", help="Explicitly authorize cloud LLM providers"),
+    static_only: bool = typer.Option(False, "--static-only", help="Disable model-backed remediation"),
     format: str = typer.Option("json", "--format", "-f"),
 ) -> None:
     """Monitor a published PR's CI checks, diagnose failures, inspect maintainer feedback, and assess readiness."""
@@ -6004,12 +6009,14 @@ def contribution_monitor(
     import json as _json
     import uuid
 
+    from forge.llm.routing import resolve_provider_route
     from forge.publication.contribution_orchestrator import ContributionOrchestrator
     from forge.publication.contribution_plan import ContributionAuthorization, ScopedContributionPolicy
     from forge.publication.lifecycle_orchestrator import (
         ContributionLifecycleOrchestrator,
         LifecycleBudgets,
     )
+    from forge.storage.store import ForgeStore
     from forge.workflow.p15_repair import P15RepairService
 
     try:
@@ -6041,6 +6048,22 @@ def contribution_monitor(
                 expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
             )
 
+        settings = get_settings()
+        route = resolve_provider_route(
+            explicit_provider=provider,
+            explicit_model=model,
+            local_only=local_only,
+            static_only=static_only,
+            cloud=cloud,
+            settings=settings,
+        )
+        llm_prov = None
+        if route.allowed and not static_only and route.provider:
+            try:
+                llm_prov = get_provider(provider_name=route.provider, model=route.model)
+            except Exception:
+                llm_prov = None
+
         life_orch = ContributionLifecycleOrchestrator(store=store)
         existing_life = life_orch.load_lifecycle(run_id)
         life_sess = life_orch.start_or_resume_session(
@@ -6058,6 +6081,9 @@ def contribution_monitor(
             repo_root=repo_root,
             authorization=auth_obj,
             scoped_policy=policy_obj,
+            llm_provider=llm_prov,
+            provider_name=route.provider,
+            model_name=route.model,
             allow_comments=allow_comments,
         )
         out = result.model_dump(mode="json")

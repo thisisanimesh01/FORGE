@@ -22,6 +22,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forge.analysis.evidence import EvidenceType, create_evidence
 from forge.config import redact_secrets
+from forge.llm.model_output_contract import (
+    _contains_prompt_injection,
+    _looks_truncated,
+    extract_json_payload,
+)
+from forge.llm.models import ChatMessage, LLMRequest, MessageRole
+from forge.llm.provider import LLMProvider
 from forge.publication.ci_monitor import (
     CIFailureCategory,
     CIFailureClassifier,
@@ -114,6 +121,7 @@ class FollowupCommitRecord(BaseModel):
     commit_sha: str
     patch_digest: str
     reason: str
+    provenance: str = "deterministic_callback"
     affected_files: List[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -197,6 +205,118 @@ class RemediationCandidate(BaseModel):
     extra_test_file: Optional[str] = None
     extra_test_code: Optional[str] = None
     summary: str = ""
+    provenance: str = "deterministic_callback"
+
+
+class ModelBackedLifecycleProvider:
+    """Bounded, fail-closed LLM provider adapter for CI failure and feedback resolution."""
+
+    def __init__(
+        self,
+        *,
+        provider: LLMProvider,
+        provider_name: str,
+        model_name: Optional[str],
+        repo_root: Path,
+        allowed_files: Set[str],
+        max_requests: int = 3,
+        request_timeout_seconds: float = 180.0,
+    ) -> None:
+        self.provider = provider
+        self.provider_name = provider_name
+        self.model_name = model_name or "default"
+        self.repo_root = Path(repo_root).resolve()
+        self.allowed_files = sorted(allowed_files)
+        self.max_requests = max_requests
+        self.request_timeout_seconds = request_timeout_seconds
+        self.requests_used = 0
+
+    def _read_bounded_context(self) -> str:
+        parts: List[str] = []
+        budget = 10000
+        for rel in self.allowed_files:
+            if budget <= 0:
+                break
+            p = (self.repo_root / rel).resolve()
+            if not p.is_file():
+                continue
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")[:3500]
+            except Exception:
+                continue
+            chunk = f"=== {rel} ===\n{text}\n"
+            parts.append(chunk[:budget])
+            budget -= len(chunk)
+        return redact_secrets("\n".join(parts))
+
+    def _invoke(self, prompt: str) -> Optional[RemediationCandidate]:
+        if self.requests_used >= self.max_requests:
+            return None
+        self.requests_used += 1
+        req = LLMRequest(
+            messages=[
+                ChatMessage(
+                    role=MessageRole.SYSTEM,
+                    content=(
+                        "You are a software maintenance engineer. Respond ONLY with valid JSON containing keys: "
+                        "unified_diff (string), commit_message (string), extra_test_file (string or null), "
+                        "extra_test_code (string or null), summary (string). "
+                        "Modify ONLY the allowed source files; never touch .github/workflows or secrets."
+                    ),
+                ),
+                ChatMessage(role=MessageRole.USER, content=prompt),
+            ],
+            temperature=0.1,
+            max_tokens=1600,
+        )
+        try:
+            resp = self.provider.generate(req)
+        except Exception:
+            return None
+        raw = (getattr(resp, "text", None) or getattr(resp, "content", None) or "").strip()
+        if not raw or _looks_truncated(raw) or _contains_prompt_injection(raw):
+            return None
+        try:
+            payload = extract_json_payload(raw)
+        except Exception:
+            return None
+        if not isinstance(payload, dict) or not payload.get("unified_diff") or not payload.get("commit_message"):
+            return None
+        return RemediationCandidate(
+            unified_diff=str(payload["unified_diff"]),
+            commit_message=str(payload["commit_message"]),
+            extra_test_file=payload.get("extra_test_file"),
+            extra_test_code=payload.get("extra_test_code"),
+            summary=str(payload.get("summary") or ""),
+            provenance=f"model:{self.provider_name}:{self.model_name}",
+        )
+
+    def generate_for_ci_failure(
+        self, diagnosis: CIFailureDiagnosis, session: ContributionLifecycleSession
+    ) -> Optional[RemediationCandidate]:
+        ctx = self._read_bounded_context()
+        prompt = (
+            f"CI failed on PR #{session.pr_number} ({session.repo_full_name}) head {diagnosis.head_sha[:12]}.\n"
+            f"Failure category: {diagnosis.category.value}\n"
+            f"Failing checks: {', '.join(diagnosis.failing_check_names)}\n"
+            f"Sanitized failure excerpt:\n{redact_secrets(diagnosis.sanitized_excerpt[:2000])}\n\n"
+            f"Allowed files: {self.allowed_files}\n"
+            f"Current repository files:\n{ctx}\n"
+        )
+        return self._invoke(prompt)
+
+    def generate_for_feedback(
+        self, item: FeedbackItem, session: ContributionLifecycleSession
+    ) -> Optional[RemediationCandidate]:
+        ctx = self._read_bounded_context()
+        prompt = (
+            f"Maintainer ({item.author_login}) left feedback on PR #{session.pr_number} ({session.repo_full_name}):\n"
+            f"Category: {item.category.value}\n"
+            f"Comment: {redact_secrets(item.body[:1500])}\n\n"
+            f"Allowed files: {self.allowed_files}\n"
+            f"Current repository files:\n{ctx}\n"
+        )
+        return self._invoke(prompt)
 
 
 class ContributionLifecycleOrchestrator:
@@ -258,6 +378,9 @@ class ContributionLifecycleOrchestrator:
         scoped_policy: Optional[ScopedContributionPolicy] = None,
         remediation_provider: Optional[Callable[[CIFailureDiagnosis, ContributionLifecycleSession], Optional[RemediationCandidate]]] = None,
         feedback_provider: Optional[Callable[[FeedbackItem, ContributionLifecycleSession], Optional[RemediationCandidate]]] = None,
+        llm_provider: Optional[LLMProvider] = None,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
         authorized_maintainers: Optional[Set[str]] = None,
         allow_comments: bool = False,
         push_transport_override: Optional[Any] = None,
@@ -308,6 +431,20 @@ class ContributionLifecycleOrchestrator:
         allowed_files = set(dossier.candidate_patch.affected_files) if dossier.candidate_patch else set()
         if dossier.regression_test_artifacts is not None:
             allowed_files.add(dossier.regression_test_artifacts.test_file)
+
+        if llm_provider is not None and (remediation_provider is None or feedback_provider is None):
+            model_adapter = ModelBackedLifecycleProvider(
+                provider=llm_provider,
+                provider_name=provider_name or "llm",
+                model_name=model_name,
+                repo_root=repo_root,
+                allowed_files=allowed_files,
+                max_requests=max(1, session.budgets.max_remediation_attempts + session.budgets.max_followup_commits),
+            )
+            if remediation_provider is None:
+                remediation_provider = model_adapter.generate_for_ci_failure
+            if feedback_provider is None:
+                feedback_provider = model_adapter.generate_for_feedback
 
         try:
             poll_cfg = CIMonitorConfig(
@@ -683,15 +820,35 @@ class ContributionLifecycleOrchestrator:
                 if candidate.extra_test_file.startswith(".github/workflows"):
                     return False, None, "Cannot modify GitHub Actions workflows."
                 et_path = assert_contained_path(ws_dir / candidate.extra_test_file, ws_dir)
+                if et_path.exists() or (repo_root / candidate.extra_test_file).exists():
+                    return False, None, f"Follow-up test '{candidate.extra_test_file}' would overwrite an existing file."
                 et_path.parent.mkdir(parents=True, exist_ok=True)
                 et_path.write_text(candidate.extra_test_code, encoding="utf-8")
                 staged_files.append(candidate.extra_test_file)
                 test_files_to_run.append(candidate.extra_test_file)
 
-            # Verify in sandbox: original defect remains fixed + new tests pass
+            # Verify in sandbox: compilation + original defect remains fixed + new tests pass
             healthy, h_msg = self.sandbox.check_health()
             if not healthy:
                 return False, None, f"Sandbox unavailable for follow-up verification: {h_msg}"
+            py_files = sorted(f for f in set(staged_files) if f.endswith(".py"))
+            if py_files:
+                comp_chk = SelectedCheck(
+                    check_id="followup_compile",
+                    category=TestScopeCategory.REGRESSION,
+                    command=["python", "-m", "py_compile", *py_files],
+                    target_files=py_files,
+                    is_required=True,
+                    rationale="Compile modified and added Python files.",
+                )
+                comp_res = self.sandbox.execute_check(
+                    check=comp_chk,
+                    workspace_path=ws_dir,
+                    policy=VerificationPolicy(),
+                    run_id=f"followup_compile_{session.lifecycle_id}",
+                )
+                if comp_res.exit_code != 0:
+                    return False, None, "Follow-up Python compilation check failed."
             if test_files_to_run:
                 chk = SelectedCheck(
                     check_id="followup_verify",
@@ -747,13 +904,22 @@ class ContributionLifecycleOrchestrator:
                     )
                 finally:
                     shutil.rmtree(askpass_dir, ignore_errors=True)
-                pushed_sha = new_sha
+                ref_resp = gh._request_get(
+                    f"/repos/{session.fork_owner}/{session.fork_repo}/git/ref/heads/{session.branch_name}"
+                )
+                if ref_resp.status_code != 200:
+                    return False, None, f"Failed to verify remote branch SHA after push (HTTP {ref_resp.status_code})."
+                remote_sha = (ref_resp.json().get("object") or {}).get("sha")
+                if remote_sha != new_sha:
+                    return False, None, f"Remote branch SHA '{remote_sha}' does not match pushed commit '{new_sha}'."
+                pushed_sha = remote_sha
 
             session.followup_commits.append(
                 FollowupCommitRecord(
                     commit_sha=pushed_sha,
                     patch_digest=p_digest,
                     reason=reason,
+                    provenance=candidate.provenance,
                     affected_files=staged_unique,
                 )
             )

@@ -231,10 +231,16 @@ def build_contribution_plan(
     )
     pr_title = f"fix: {dossier.repair_strategy.title[:68]}"
     issue_ref = f"\n\nCloses #{linked_issue_number}" if linked_issue_number else ""
+    expected_desc = (dossier.repair_strategy.expected_behavior or "").strip()
+    if "fails at" in expected_desc.lower() or "failing" in expected_desc.lower() or not expected_desc:
+        expected_desc = (
+            f"The affected code ({affected}) should behave according to its intended contract "
+            f"and pass the verified regression test (`{reg_file}`): {dossier.repair_strategy.description}"
+        )
     pr_body = (
         f"## Problem & Root Cause\n"
         f"{dossier.repair_strategy.description}\n\n"
-        f"**Expected behaviour:** {dossier.repair_strategy.expected_behavior}\n\n"
+        f"**Expected behaviour:** {expected_desc}\n\n"
         f"## Changes Made\n"
         f"- Modified source file(s): {affected}\n"
         f"- Added regression test: `{reg_file}`\n\n"
