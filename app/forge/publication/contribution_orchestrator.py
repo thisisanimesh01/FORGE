@@ -200,7 +200,7 @@ class ContributionOrchestrator:
         if dry_run:
             return session
 
-        # 1. Authorization gate
+        # 1. Authorization & identity agreement gate
         ok, auth_errors = validate_contribution_authorization(
             plan,
             authorization=authorization,
@@ -217,6 +217,51 @@ class ContributionOrchestrator:
             session.errors.append(f"Eligibility is not ELIGIBLE_FOR_PREPARATION ({eligibility.decision.value}).")
             self.persist_session(session)
             return session
+
+        if (
+            plan.run_id != dossier.run_id
+            or plan.run_id != eligibility.run_id
+            or plan.finding_id != dossier.finding_id
+            or plan.finding_id != eligibility.finding_id
+            or plan.dossier_id != dossier.dossier_id
+            or plan.eligibility_id != eligibility.eligibility_id
+            or plan.patch_digest != dossier.patch_digest
+            or session.run_id != plan.run_id
+            or session.finding_id != plan.finding_id
+            or session.plan.plan_digest != plan.plan_digest
+        ):
+            session.stage = ContributionStage.BLOCKED
+            session.errors.append("Eligibility, dossier, plan, and session identity/digest mismatch.")
+            self.persist_session(session)
+            return session
+
+        strat = dossier.repair_strategy
+        strat_text = f"{strat.strategy_id} {strat.title} {strat.description} {strat.approach}".lower()
+        if (
+            strat.approach == "unknown_or_manual_investigation"
+            or "manual investigation" in strat_text
+            or "insufficient_evidence" in strat_text
+            or "insufficient/unresolved" in strat_text
+        ):
+            session.stage = ContributionStage.BLOCKED
+            session.errors.append("Repair strategy indicates insufficient evidence or manual investigation.")
+            self.persist_session(session)
+            return session
+
+        if plan.regression_test_digest:
+            if dossier.regression_test_artifacts is None:
+                session.stage = ContributionStage.BLOCKED
+                session.errors.append("Missing required regression-test artifact bound to plan.")
+                self.persist_session(session)
+                return session
+            actual_reg_digest = hashlib.sha256(
+                dossier.regression_test_artifacts.test_code.encode("utf-8")
+            ).hexdigest()
+            if actual_reg_digest != plan.regression_test_digest:
+                session.stage = ContributionStage.BLOCKED
+                session.errors.append("Regression-test content digest mismatch against plan.")
+                self.persist_session(session)
+                return session
 
         session.authorization_id = (
             authorization.approval_id if authorization else scoped_policy.policy_id  # type: ignore[union-attr]
@@ -235,71 +280,99 @@ class ContributionOrchestrator:
 
         ws_dir = Path(tempfile.mkdtemp(prefix=f"forge_contrib_ws_{session.session_id}_"))
         try:
-            # 2. Isolated workspace setup
-            if session.stage in {ContributionStage.AUTHORIZED, ContributionStage.WORKSPACE_READY}:
+            def _revalidate_before_mutation(op_name: str) -> None:
+                auth_ok, errs = validate_contribution_authorization(
+                    plan, authorization=authorization, scoped_policy=scoped_policy
+                )
+                if not auth_ok:
+                    raise RuntimeError(f"Authorization revalidation failed before {op_name}: {'; '.join(errs)}")
+
+            # Reconcile durable remote push state on restart before touching local workspace
+            if "commit_sha" in session.receipts and "pushed_sha" not in session.receipts and session.fork_owner and session.fork_repo and session.branch_name:
+                ref_resp = gh._request_get(
+                    f"/repos/{session.fork_owner}/{session.fork_repo}/git/ref/heads/{session.branch_name}"
+                )
+                if ref_resp.status_code == 200:
+                    remote_sha = (ref_resp.json().get("object") or {}).get("sha")
+                    if remote_sha == session.commit_sha:
+                        session.pushed_remote_sha = remote_sha
+                        session.receipts["pushed_sha"] = remote_sha
+                        session.stage = ContributionStage.PUSHED
+                        self.persist_session(session)
+
+            needs_local_git = "pushed_sha" not in session.receipts
+            if needs_local_git:
+                # 2. Isolated workspace setup (re-prepared cleanly if restarted before push)
                 self._prepare_isolated_workspace(repo_root, ws_dir, plan)
-                session.stage = ContributionStage.WORKSPACE_READY
-                self.persist_session(session)
+                if session.stage == ContributionStage.AUTHORIZED:
+                    session.stage = ContributionStage.WORKSPACE_READY
+                    self.persist_session(session)
 
-            # 3. Fork discovery / creation
-            if "fork_ready" not in session.receipts:
-                fork_owner, fork_repo, fork_url, fork_id = self._ensure_fork(gh, plan)
-                session.fork_owner = fork_owner
-                session.fork_repo = fork_repo
-                session.fork_url = fork_url
-                session.fork_repo_id = fork_id
-                session.receipts["fork_ready"] = True
-                session.stage = ContributionStage.FORK_READY
-                self.persist_session(session)
+                # 3. Fork discovery / creation
+                if "fork_ready" not in session.receipts:
+                    _revalidate_before_mutation("fork")
+                    fork_owner, fork_repo, fork_url, fork_id = self._ensure_fork(gh, plan)
+                    session.fork_owner = fork_owner
+                    session.fork_repo = fork_repo
+                    session.fork_url = fork_url
+                    session.fork_repo_id = fork_id
+                    session.receipts["fork_ready"] = True
+                    session.stage = ContributionStage.FORK_READY
+                    self.persist_session(session)
 
-            # 4. Branch creation (collision-safe)
-            if "branch_ready" not in session.receipts:
-                branch_name = self._create_unique_branch(gh, ws_dir, session)
-                session.branch_name = branch_name
-                session.receipts["branch_ready"] = branch_name
-                session.stage = ContributionStage.BRANCH_READY
-                self.persist_session(session)
+                # 4. Branch creation (collision-safe)
+                if "branch_ready" not in session.receipts:
+                    _revalidate_before_mutation("branch")
+                    branch_name = self._create_unique_branch(gh, ws_dir, session)
+                    session.branch_name = branch_name
+                    session.receipts["branch_ready"] = branch_name
+                    session.stage = ContributionStage.BRANCH_READY
+                    self.persist_session(session)
+                else:
+                    _run_git(ws_dir, ["checkout", "-b", session.branch_name or plan.branch_name])
 
-            # 5. Exact verified patch application + sandbox verification
-            if "patch_verified" not in session.receipts:
-                staged_files = self._apply_and_verify_patch(ws_dir, repo_root, dossier, plan)
-                session.receipts["staged_files"] = staged_files
-                session.receipts["patch_verified"] = True
-                session.stage = ContributionStage.PATCH_VERIFIED
-                self.persist_session(session)
+                # 5. Exact verified patch application + sandbox verification
+                if "patch_verified" not in session.receipts or "commit_sha" not in session.receipts:
+                    staged_files = self._apply_and_verify_patch(ws_dir, repo_root, dossier, plan)
+                    session.receipts["staged_files"] = staged_files
+                    session.receipts["patch_verified"] = True
+                    session.stage = ContributionStage.PATCH_VERIFIED
+                    self.persist_session(session)
 
-            # 6. Verified commit creation
-            if "commit_sha" not in session.receipts:
-                commit_sha, tree_digest = self._create_verified_commit(
-                    ws_dir=ws_dir,
-                    plan=plan,
-                    staged_files=session.receipts["staged_files"],
-                    author_name=author_name or plan.account_login,
-                    author_email=author_email or f"{plan.account_login}@users.noreply.github.com",
-                )
-                session.commit_sha = commit_sha
-                session.tree_digest = tree_digest
-                session.receipts["commit_sha"] = commit_sha
-                session.stage = ContributionStage.COMMITTED
-                self.persist_session(session)
+                # 6. Verified commit creation
+                if "commit_sha" not in session.receipts:
+                    commit_sha, tree_digest = self._create_verified_commit(
+                        ws_dir=ws_dir,
+                        plan=plan,
+                        staged_files=session.receipts["staged_files"],
+                        author_name=author_name or plan.account_login,
+                        author_email=author_email or f"{plan.account_login}@users.noreply.github.com",
+                    )
+                    session.commit_sha = commit_sha
+                    session.tree_digest = tree_digest
+                    session.receipts["commit_sha"] = commit_sha
+                    session.stage = ContributionStage.COMMITTED
+                    self.persist_session(session)
 
-            # 7. Controlled push
-            if "pushed_sha" not in session.receipts:
-                pushed_sha = self._push_branch(
-                    gh=gh,
-                    ws_dir=ws_dir,
-                    session=session,
-                    authorization=authorization,
-                    scoped_policy=scoped_policy,
-                    push_transport_override=push_transport_override,
-                )
-                session.pushed_remote_sha = pushed_sha
-                session.receipts["pushed_sha"] = pushed_sha
-                session.stage = ContributionStage.PUSHED
-                self.persist_session(session)
+                # 7. Controlled push
+                if "pushed_sha" not in session.receipts:
+                    _revalidate_before_mutation("push")
+                    pushed_sha = self._push_branch(
+                        gh=gh,
+                        ws_dir=ws_dir,
+                        session=session,
+                        authorization=authorization,
+                        scoped_policy=scoped_policy,
+                        push_transport_override=push_transport_override,
+                    )
+                    session.pushed_remote_sha = pushed_sha
+                    session.receipts["pushed_sha"] = pushed_sha
+                    session.stage = ContributionStage.PUSHED
+                    self.persist_session(session)
 
             # 8. Issue linking or creation
             if "issue_done" not in session.receipts:
+                _revalidate_before_mutation("issue")
                 issue_num, issue_url = self._handle_issue(gh, plan)
                 if issue_num is not None:
                     session.issue_number = issue_num
@@ -310,6 +383,7 @@ class ContributionOrchestrator:
 
             # 9. Pre-submission revalidation & PR creation (never auto-merged)
             if "pr_number" not in session.receipts:
+                _revalidate_before_mutation("pull_request")
                 pr_num, pr_url, pr_head = self._create_pull_request(gh, repo_root, plan, session)
                 session.pr_number = pr_num
                 session.pr_url = pr_url
@@ -461,8 +535,15 @@ class ContributionOrchestrator:
             raise RuntimeError(f"Patch application failed: {'; '.join(outcome.errors)}")
 
         staged_files = list(outcome.modified_files)
+        if plan.regression_test_digest and dossier.regression_test_artifacts is None:
+            raise RuntimeError("Missing required regression-test artifact for final contribution verification.")
+
         if dossier.regression_test_artifacts is not None:
             reg = dossier.regression_test_artifacts
+            if plan.regression_test_digest:
+                actual_td = hashlib.sha256(reg.test_code.encode("utf-8")).hexdigest()
+                if actual_td != plan.regression_test_digest:
+                    raise RuntimeError("Regression-test content digest mismatch against plan.")
             if (repo_root / reg.test_file).exists():
                 raise RuntimeError(f"Regression test '{reg.test_file}' would overwrite existing test file.")
             reg_path = assert_contained_path(ws_dir / reg.test_file, ws_dir)
@@ -474,6 +555,23 @@ class ContributionOrchestrator:
             healthy, h_msg = self.sandbox.check_health()
             if not healthy:
                 raise RuntimeError(f"Sandbox unavailable for final contribution verification: {h_msg}")
+            compile_chk = SelectedCheck(
+                check_id="final_contrib_compile",
+                category=TestScopeCategory.REGRESSION,
+                command=["python", "-m", "py_compile", *allowed, reg.test_file],
+                target_files=allowed,
+                is_required=True,
+                rationale="Final contribution tree syntax compilation check.",
+            )
+            compile_res = self.sandbox.execute_check(
+                check=compile_chk,
+                workspace_path=ws_dir,
+                policy=VerificationPolicy(),
+                run_id=f"contrib_compile_{plan.plan_id}",
+            )
+            if compile_res.exit_code != 0:
+                raise RuntimeError("Final contribution tree compilation check failed.")
+
             chk = SelectedCheck(
                 check_id="final_contrib_reg",
                 category=TestScopeCategory.REGRESSION,
@@ -613,6 +711,8 @@ class ContributionOrchestrator:
             plan.upstream_owner, plan.upstream_repo, q_ctx
         )
         dup = DuplicateDetector().evaluate(q_ctx, items, search_complete=complete, requests_used=used, errors=errs)
+        if not complete or dup.overall_classification == DuplicateClassification.INSUFFICIENT_EVIDENCE:
+            raise RuntimeError("Aborted issue creation: duplicate search incomplete or insufficient.")
         if dup.overall_classification in {DuplicateClassification.EXACT_DUPLICATE, DuplicateClassification.LIKELY_DUPLICATE}:
             raise RuntimeError("Aborted issue creation: duplicate issue detected.")
 
@@ -640,14 +740,49 @@ class ContributionOrchestrator:
             raise RuntimeError("Upstream target branch moved since verification; PR aborted.")
 
         policy = analyze_contribution_policy(repo_root, source_revision=plan.verified_base_sha)
-        if policy.decision.value == "PROHIBITED":
-            raise RuntimeError("Repository policy prohibits contribution.")
+        if policy.decision.value in {"PROHIBITED", "NEEDS_REVIEW", "UNKNOWN"}:
+            raise RuntimeError(f"Repository policy blocks or requires review ({policy.decision.value}).")
+        if policy.cla_required and not plan.cla_required:
+            raise RuntimeError("Newly detected CLA requirement is not satisfied by contribution plan.")
+        if policy.dco_required and not plan.dco_required:
+            raise RuntimeError("Newly detected DCO requirement is not satisfied by contribution plan.")
+        if policy.issue_first_required and not plan.linked_issue_number and not session.issue_number:
+            raise RuntimeError("Repository requires issue-first workflow before PR submission.")
 
         head_ref = (
             session.branch_name
             if session.fork_owner == plan.upstream_owner
             else f"{session.fork_owner}:{session.branch_name}"
         )
+        # Reconcile if PR already exists for this head branch (idempotency after ambiguous network failure)
+        existing_head = (
+            f"{session.fork_owner}:{session.branch_name}"
+            if session.fork_owner
+            else head_ref
+        )
+        existing_pr_resp = gh._request_get(
+            f"/repos/{plan.upstream_owner}/{plan.upstream_repo}/pulls",
+            params={"head": existing_head, "base": plan.target_branch, "state": "open"},
+        )
+        if existing_pr_resp.status_code == 200:
+            existing_prs = existing_pr_resp.json()
+            if isinstance(existing_prs, list) and existing_prs:
+                ex = existing_prs[0]
+                return int(ex["number"]), str(ex["html_url"]), str((ex.get("head") or {}).get("sha") or "")
+
+        # Recheck duplicate PRs immediately before submission
+        q_ctx = DefectQueryContext(
+            title=plan.proposed_pr_title,
+            description=plan.proposed_pr_body,
+        )
+        items, complete, used, errs = GitHubIssueDiscoveryService(gh).discover(
+            plan.upstream_owner, plan.upstream_repo, q_ctx
+        )
+        dup = DuplicateDetector().evaluate(q_ctx, items, search_complete=complete, requests_used=used, errors=errs)
+        if not complete or dup.overall_classification == DuplicateClassification.INSUFFICIENT_EVIDENCE:
+            raise RuntimeError("Aborted PR creation: duplicate search incomplete or insufficient.")
+        if dup.overall_classification in {DuplicateClassification.EXACT_DUPLICATE, DuplicateClassification.LIKELY_DUPLICATE}:
+            raise RuntimeError("Aborted PR creation: duplicate issue or PR detected.")
         body = plan.proposed_pr_body
         if session.issue_number and f"#{session.issue_number}" not in body:
             body = f"{body}\n\nCloses #{session.issue_number}"

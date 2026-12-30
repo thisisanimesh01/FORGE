@@ -59,7 +59,7 @@ class ScopedContributionPolicy(BaseModel):
 class ContributionAuthorization(BaseModel):
     """Explicit digest-bound operator authorization for external publication."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     approval_id: str
     plan_id: str
@@ -85,6 +85,8 @@ class ContributionAuthorization(BaseModel):
 
 class ContributionExecutionPlan(BaseModel):
     """Typed, digest-bound contribution plan produced before any external write."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     plan_id: str
     run_id: str
@@ -129,17 +131,31 @@ def compute_contribution_plan_digest(plan: ContributionExecutionPlan) -> str:
         "eligibility_id": plan.eligibility_id,
         "dossier_id": plan.dossier_id,
         "account_login": plan.account_login,
+        "upstream_owner": plan.upstream_owner,
+        "upstream_repo": plan.upstream_repo,
         "upstream_full_name": plan.upstream_full_name,
         "target_branch": plan.target_branch,
         "verified_base_sha": plan.verified_base_sha,
+        "repository_visibility": plan.repository_visibility,
         "patch_digest": plan.patch_digest,
         "regression_test_digest": plan.regression_test_digest,
+        "policy_conditions": list(plan.policy_conditions),
+        "cla_required": plan.cla_required,
+        "dco_required": plan.dco_required,
+        "issue_first_required": plan.issue_first_required,
         "fork_owner": plan.fork_owner,
         "fork_repo": plan.fork_repo,
         "branch_name": plan.branch_name,
         "commit_message": plan.commit_message,
+        "proposed_issue_title": plan.proposed_issue_title,
+        "proposed_issue_body": plan.proposed_issue_body,
+        "create_issue_required": plan.create_issue_required,
+        "linked_issue_number": plan.linked_issue_number,
         "proposed_pr_title": plan.proposed_pr_title,
+        "proposed_pr_body": plan.proposed_pr_body,
+        "pr_draft": plan.pr_draft,
         "expected_operations": sorted(plan.expected_operations),
+        "expires_at": plan.expires_at,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -160,6 +176,17 @@ def build_contribution_plan(
         )
     if dossier.actual_verification_status != "VERIFIED_FIXED" or dossier.candidate_patch is None:
         raise ValueError("Cannot build contribution plan: repair dossier is not VERIFIED_FIXED.")
+    strat = dossier.repair_strategy
+    strat_text = f"{strat.strategy_id} {strat.title} {strat.description} {strat.approach}".lower()
+    if (
+        strat.approach == "unknown_or_manual_investigation"
+        or "manual investigation" in strat_text
+        or "insufficient_evidence" in strat_text
+        or "insufficient/unresolved" in strat_text
+    ):
+        raise ValueError(
+            "Cannot build contribution plan: repair strategy indicates insufficient evidence or manual investigation."
+        )
     if not eligibility.account_login or eligibility.repo_identity is None:
         raise ValueError("Eligibility artifact is missing authenticated account or repository identity.")
 

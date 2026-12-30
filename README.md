@@ -244,6 +244,7 @@ The development roadmap of FORGE is **100% complete**:
 - **Phase 16 (v0.2.0)**:
   - **P16-M1**: Read-Only GitHub Authentication, Repository Identity, Contribution Policy Intelligence, Duplicate Detection, and Verified Contribution Eligibility Gate (`forge contribution-preflight`, complete)
   - **P16-M2**: Authorized Contribution Planning, Safe Fork Management, Isolated Contribution Workspace, Verified Commit/Push, and Pull Request Generation (`forge contribution-publish`, complete)
+  - **P16-M3**: Bounded PR CI Monitoring, Failure Diagnosis, Verified Follow-Up Remediation, Maintainer Feedback Intelligence, and Final Review Readiness Gate (`forge contribution-monitor`, complete; target PRs are never auto-merged)
 
 ---
 

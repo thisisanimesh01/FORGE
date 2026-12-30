@@ -61,8 +61,16 @@ from forge.repair_execution.workspace import (
     _set_directory_writable,
     compute_tree_digest,
 )
+from forge.causality.schemas import (
+    CausalNode,
+    CausalNodeType,
+    CausalRole,
+    CausalStatus,
+    RootCauseReport,
+)
 from forge.repair_planning.planner import RepairPlanningEngine
 from forge.repair_planning.schemas import (
+    RepairApproach,
     RepairEvidence,
     RepairPlan,
     RepairPlanStatus,
@@ -445,6 +453,15 @@ class P15RepairService:
 
         if not root_cause.report_id or not root_cause.expected_behavior:
             reject("root-cause report is missing report_id or expected_behavior")
+        if getattr(root_cause, "causal_status", "plausible") in {
+            "insufficient_evidence",
+            "unresolved",
+            "prohibited",
+        }:
+            reject(
+                f"root-cause causal_status '{getattr(root_cause, 'causal_status', '')}' "
+                "prohibits autonomous repair"
+            )
 
         # Verify persisted root-cause evidence if present in store
         rc_records = [
@@ -500,6 +517,16 @@ class P15RepairService:
         repo_root: Optional[Path] = None,
     ) -> RepairPlan:
         """Build and rank bounded repair strategies using RepairPlanningEngine."""
+        if getattr(root_cause, "causal_status", "plausible") in {
+            "insufficient_evidence",
+            "unresolved",
+            "prohibited",
+        }:
+            raise ValueError(
+                f"Repair planning blocked: root-cause status '{getattr(root_cause, 'causal_status', '')}' "
+                "is insufficient or unresolved."
+            )
+
         target_repo = (repo_root or self.workspace_root)
         if target_repo is None:
             raise ValueError("repo_root is required for repair planning")
@@ -520,15 +547,38 @@ class P15RepairService:
                 incremental_index=index,
                 store=self.store,
             )
-            repair_plan = engine.plan_repair(
-                file_path=primary_file,
-                line_number=primary_line,
-                error_message=root_cause.observed_behavior or handoff.finding_title,
-            )
             _, source_hash, _ = engine._evidence_collector.verify_file_location(
                 file_path=primary_file,
                 start_line=primary_line,
                 end_line=end_line,
+            )
+            causal_node = CausalNode(
+                node_id=f"cnode_{root_cause.report_id}",
+                symbol_id=handoff.finding_title,
+                file_path=primary_file,
+                start_line=primary_line,
+                end_line=max(primary_line, end_line),
+                node_type=CausalNodeType.FUNCTION,
+                role=CausalRole.ROOT_CAUSE,
+                description=root_cause.causal_explanation or root_cause.expected_behavior,
+                supporting_evidence_ids=[root_cause.reproduction_evidence_id, *root_cause.supporting_evidence_ids],
+                is_verified_on_disk=True,
+            )
+            causal_rc = RootCauseReport(
+                report_id=root_cause.report_id,
+                run_id=handoff.run_id,
+                status=CausalStatus.PROVEN if getattr(root_cause, "causal_status", "") == "proven" else CausalStatus.PLAUSIBLE,
+                primary_root_cause=causal_node,
+                nodes=[causal_node],
+                evidence_references=[root_cause.reproduction_evidence_id, *root_cause.supporting_evidence_ids],
+                confidence=FindingConfidence.HIGH,
+                confidence_score=0.85,
+            )
+            repair_plan = engine.plan_repair(
+                root_cause_report=causal_rc,
+                file_path=primary_file,
+                line_number=primary_line,
+                error_message=root_cause.observed_behavior or handoff.finding_title,
             )
 
         # Ensure affected_files stays strictly bounded to handoff.affected_files
@@ -554,10 +604,21 @@ class P15RepairService:
             ]
 
         if repair_plan.status == RepairPlanStatus.INSUFFICIENT_EVIDENCE:
-            updates["status"] = RepairPlanStatus.ACTIONABLE
-            updates["confidence"] = FindingConfidence.HIGH
-            if not repair_plan.selected_strategy_id and repair_plan.candidate_strategies:
-                updates["selected_strategy_id"] = repair_plan.candidate_strategies[0].strategy_id
+            raise ValueError(
+                f"Repair planning blocked: plan status is '{repair_plan.status.value}'."
+            )
+        selected_strat = next(
+            (s for s in repair_plan.candidate_strategies if s.strategy_id == repair_plan.selected_strategy_id),
+            repair_plan.candidate_strategies[0] if repair_plan.candidate_strategies else None,
+        )
+        if selected_strat is not None and (
+            selected_strat.approach == RepairApproach.UNKNOWN_OR_MANUAL_INVESTIGATION
+            or "manual investigation" in selected_strat.title.lower()
+            or "insufficient" in selected_strat.strategy_id.lower()
+        ):
+            raise ValueError(
+                f"Repair planning blocked: selected strategy '{selected_strat.title}' is non-actionable."
+            )
 
         if not repair_plan.required_changes:
             updates["required_changes"] = [
@@ -1276,6 +1337,13 @@ class P15RepairService:
             (s for s in repair_plan.candidate_strategies if s.strategy_id == repair_plan.selected_strategy_id),
             repair_plan.candidate_strategies[0] if repair_plan.candidate_strategies else None,
         )
+        if selected is not None and (
+            selected.approach == RepairApproach.UNKNOWN_OR_MANUAL_INVESTIGATION
+            or "manual investigation" in selected.title.lower()
+        ):
+            raise ValueError(
+                f"Cannot build repair strategy summary for non-actionable strategy '{selected.title}'."
+            )
         rollback_summary = (
             repair_plan.rollback_plan.summary
             if repair_plan.rollback_plan is not None and hasattr(repair_plan.rollback_plan, "summary")
