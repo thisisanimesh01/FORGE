@@ -276,6 +276,7 @@ class P15RootCauseReport(BaseModel):
     contradictory_evidence_ids: List[str] = Field(default_factory=list)
     alternative_hypotheses: List[str] = Field(default_factory=list)
     confidence: str = "low"
+    causal_status: str = "plausible"
     limitations: List[str] = Field(default_factory=list)
     recommended_repair_scope: List[str] = Field(default_factory=list)
 
@@ -547,7 +548,15 @@ class P15ReproductionService:
             report.supporting_evidence_ids = list(rca.evidence_references)
             report.alternative_hypotheses = [h.suspected_root_cause for h in rca.alternative_explanations]
             report.confidence = rca.confidence.value
+            report.causal_status = rca.status.value
             report.limitations = list(rca.unresolved_questions or [])
+        else:
+            report.causal_status = "insufficient_evidence"
+        if not report.causal_explanation and diag is not None and report.root_cause_locations:
+            report.causal_explanation = diag.summary or f"Reproduced defect in {', '.join(report.root_cause_locations)}"
+        if report.causal_status in {"insufficient_evidence", "unresolved"} and report.root_cause_locations and report.causal_explanation and execution.status == "REPRODUCED":
+            # When reproduction + diagnosis + location are all verified, causal evidence is plausible
+            report.causal_status = "plausible"
         return report
 
     def _verify_causal_binding(

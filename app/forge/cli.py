@@ -5987,6 +5987,97 @@ def contribution_publish(
         raise typer.Exit(code=1) from None
 
 
+@app.command(name="contribution-monitor")
+def contribution_monitor(
+    path: str = typer.Argument(..., help="Local repository path"),
+    run_id: str = typer.Option(..., "--run-id", help="Persisted Phase 15/16 run ID"),
+    poll_interval: float = typer.Option(30.0, "--poll-interval", help="CI polling interval in seconds"),
+    max_monitoring_seconds: float = typer.Option(3600.0, "--max-monitoring-seconds", help="Maximum monitoring window in seconds"),
+    scoped_policy_file: Optional[str] = typer.Option(None, "--scoped-policy", help="Path to ScopedContributionPolicy JSON"),
+    approve_plan_digest: Optional[str] = typer.Option(None, "--approve-digest", help="Explicit SHA-256 plan digest approval"),
+    approver: str = typer.Option("operator@local", "--approver", help="Operator identity for explicit approval"),
+    allow_comments: bool = typer.Option(False, "--allow-comments", help="Allow authorized review reply comments"),
+    format: str = typer.Option("json", "--format", "-f"),
+) -> None:
+    """Monitor a published PR's CI checks, diagnose failures, inspect maintainer feedback, and assess readiness."""
+    from datetime import datetime, timedelta, timezone
+    import json as _json
+    import uuid
+
+    from forge.publication.contribution_orchestrator import ContributionOrchestrator
+    from forge.publication.contribution_plan import ContributionAuthorization, ScopedContributionPolicy
+    from forge.publication.lifecycle_orchestrator import (
+        ContributionLifecycleOrchestrator,
+        LifecycleBudgets,
+    )
+    from forge.workflow.p15_repair import P15RepairService
+
+    try:
+        repo_root = Path(path).resolve()
+        store = ForgeStore(db_path=Path(get_settings().db_path))
+        dossier = P15RepairService(store=store, workspace_root=repo_root).load_repair_dossier(run_id)
+        if dossier is None:
+            raise ValueError(f"No repair dossier found for run {run_id}.")
+
+        contrib_orch = ContributionOrchestrator(store=store)
+        contrib_sess = contrib_orch.load_session(run_id)
+        if contrib_sess is None or not contrib_sess.pr_number:
+            raise ValueError(f"No published contribution PR found for run {run_id}.")
+
+        policy_obj = None
+        if scoped_policy_file:
+            policy_obj = ScopedContributionPolicy.model_validate_json(
+                Path(scoped_policy_file).read_text(encoding="utf-8")
+            )
+        auth_obj = None
+        if approve_plan_digest:
+            auth_obj = ContributionAuthorization(
+                approval_id=f"cappr_{uuid.uuid4().hex[:10]}",
+                plan_id=contrib_sess.plan.plan_id,
+                plan_digest=approve_plan_digest,
+                account_login=contrib_sess.plan.account_login,
+                upstream_full_name=contrib_sess.plan.upstream_full_name,
+                approver_identity=approver,
+                expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            )
+
+        life_orch = ContributionLifecycleOrchestrator(store=store)
+        existing_life = life_orch.load_lifecycle(run_id)
+        life_sess = life_orch.start_or_resume_session(
+            contribution_session=contrib_sess,
+            budgets=LifecycleBudgets(
+                poll_interval_seconds=poll_interval,
+                max_monitoring_seconds=max_monitoring_seconds,
+            ),
+            existing_lifecycle=existing_life,
+        )
+        result = life_orch.run_lifecycle(
+            lifecycle=life_sess,
+            contribution_session=contrib_sess,
+            dossier=dossier,
+            repo_root=repo_root,
+            authorization=auth_obj,
+            scoped_policy=policy_obj,
+            allow_comments=allow_comments,
+        )
+        out = result.model_dump(mode="json")
+        if format == "json":
+            typer.echo(_json.dumps(out, indent=2))
+        else:
+            typer.echo(f"Lifecycle {result.lifecycle_id}: stage={result.stage.value} head={result.current_head_sha[:12]}")
+            if result.final_dossier is not None:
+                typer.echo(
+                    f"- readiness: {result.final_dossier.readiness_classification.value} "
+                    f"(merge_authorized={result.final_dossier.merge_authorized})"
+                )
+            if result.stop_reason:
+                typer.echo(f"- note: {result.stop_reason}")
+    except Exception as exc:
+        message = redact_secrets(str(exc)) or type(exc).__name__
+        typer.secho(f"Contribution monitor failed: {message}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+
+
 def _known_cli_command_names() -> set:
     """Return the set of registered top-level CLI command/group names."""
     try:

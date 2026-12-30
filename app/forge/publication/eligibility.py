@@ -134,6 +134,30 @@ class ContributionEligibilityService:
                 required_actions=["Complete full Phase 15 repair verification before contribution preflight."],
             )
 
+        strat = dossier.repair_strategy
+        strat_text = f"{strat.strategy_id} {strat.title} {strat.description} {strat.approach}".lower()
+        if (
+            strat.approach == "unknown_or_manual_investigation"
+            or "manual investigation" in strat_text
+            or "insufficient_evidence" in strat_text
+            or "insufficient/unresolved" in strat_text
+            or not dossier.root_cause_report_id
+        ):
+            return ContributionEligibilityArtifact(
+                eligibility_id=elig_id,
+                run_id=dossier.run_id,
+                finding_id=dossier.finding_id,
+                decision=EligibilityDecision.BLOCKED_UNVERIFIED_REPAIR,
+                patch_digest=dossier.patch_digest,
+                regression_test_digest=reg_digest,
+                dossier_id=dossier.dossier_id,
+                reasons=[
+                    "Repair dossier has insufficient or contradictory causal/strategy evidence "
+                    f"(approach={strat.approach}, title='{strat.title}')."
+                ],
+                required_actions=["Establish verified causal root-cause evidence and actionable strategy before contribution."],
+            )
+
         if compute_patch_digest(dossier.candidate_patch.unified_diff) != dossier.patch_digest:
             return ContributionEligibilityArtifact(
                 eligibility_id=elig_id,
