@@ -62,9 +62,21 @@ _DEFAULT_BASE_URLS: dict[str, str] = {
 }
 
 
+def configured_model(
+    provider: str, settings: object, *, allow_legacy_model: bool = True
+) -> str:
+    """Resolve a provider-specific ID before falling back to legacy configuration."""
+    models = getattr(settings, "provider_models", {}) or {}
+    override = (models.get(provider) or "").strip()
+    legacy = (getattr(settings, "llm_model", "") or "").strip() if allow_legacy_model else ""
+    return override or legacy or _DEFAULT_MODELS.get(provider, "")
+
+
 def get_provider(
     provider_name: Optional[str] = None,
     model: Optional[str] = None,
+    *,
+    use_default_cloud_endpoint: bool = False,
 ) -> LLMProvider:
     """Return a configured LLM provider instance.
 
@@ -94,8 +106,12 @@ def get_provider(
     settings = get_settings()
     resolved_provider = (provider_name or settings.llm_provider or "fake").lower().strip().replace("-", "_")
 
+    if use_default_cloud_endpoint and resolved_provider in _DEFAULT_BASE_URLS:
+        settings = settings.model_copy(update={"llm_api_base": None})
+    model = model or configured_model(resolved_provider, settings)
+
     if resolved_provider == "fake":
-        resolved_model = model or settings.llm_model or _DEFAULT_MODELS["fake"]
+        resolved_model = model
         return FakeLLMProvider(model_name=resolved_model)
 
     if resolved_provider == "ollama":
@@ -143,12 +159,13 @@ def _build_ollama_provider(model, settings) -> OpenAICompatibleProvider:
     else:
         api_base = ollama_base
 
-    resolved_model = model or settings.llm_model or _DEFAULT_MODELS["ollama"]
+    resolved_model = model
     # Ollama requires no API key; pass None so the Authorization header is omitted.
     provider = OpenAICompatibleProvider(
         api_key=None,
         model=resolved_model,
         api_base=api_base,
+        max_retries=settings.llm_max_retries,
     )
     return provider
 
@@ -168,11 +185,12 @@ def _build_groq_provider(model, settings) -> OpenAICompatibleProvider:
             "No automatic fallback is performed."
         )
     api_base = settings.llm_api_base or _DEFAULT_BASE_URLS["groq"]
-    resolved_model = model or settings.llm_model or _DEFAULT_MODELS["groq"]
+    resolved_model = model
     return OpenAICompatibleProvider(
         api_key=api_key,
         model=resolved_model,
         api_base=api_base,
+        max_retries=settings.llm_max_retries,
     )
 
 
@@ -191,11 +209,12 @@ def _build_gemini_provider(model, settings) -> OpenAICompatibleProvider:
             "No automatic fallback is performed."
         )
     api_base = settings.llm_api_base or _DEFAULT_BASE_URLS["gemini"]
-    resolved_model = model or settings.llm_model or _DEFAULT_MODELS["gemini"]
+    resolved_model = model
     return OpenAICompatibleProvider(
         api_key=api_key,
         model=resolved_model,
         api_base=api_base,
+        max_retries=settings.llm_max_retries,
     )
 
 
@@ -214,11 +233,12 @@ def _build_deepseek_provider(model, settings) -> OpenAICompatibleProvider:
             "No automatic fallback is performed."
         )
     api_base = settings.llm_api_base or _DEFAULT_BASE_URLS["deepseek"]
-    resolved_model = model or settings.llm_model or _DEFAULT_MODELS["deepseek"]
+    resolved_model = model
     return OpenAICompatibleProvider(
         api_key=api_key,
         model=resolved_model,
         api_base=api_base,
+        max_retries=settings.llm_max_retries,
     )
 
 
@@ -255,7 +275,7 @@ def describe_provider(provider_name: Optional[str] = None) -> dict:
     if resolved == "fake":
         return {
             "provider": "fake",
-            "model": settings.llm_model or _DEFAULT_MODELS["fake"],
+            "model": configured_model("fake", settings),
             "api_base": "N/A (offline mock)",
             "credentials_configured": True,
             "requires_network": False,
@@ -265,7 +285,7 @@ def describe_provider(provider_name: Optional[str] = None) -> dict:
         base = getattr(settings, "ollama_base_url", None) or os.environ.get("OLLAMA_BASE_URL") or settings.llm_api_base or "http://localhost:11434"
         return {
             "provider": "ollama",
-            "model": settings.llm_model or _DEFAULT_MODELS["ollama"],
+            "model": configured_model("ollama", settings),
             "api_base": base,
             "credentials_configured": True,  # No key required for local Ollama
             "requires_network": False,        # Local by default
@@ -281,7 +301,7 @@ def describe_provider(provider_name: Optional[str] = None) -> dict:
 
     return {
         "provider": resolved,
-        "model": settings.llm_model or _DEFAULT_MODELS.get(resolved, ""),
+        "model": configured_model(resolved, settings),
         "api_base": base,
         "credentials_configured": key_set,
         "requires_network": True,

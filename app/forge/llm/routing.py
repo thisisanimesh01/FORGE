@@ -15,7 +15,7 @@ from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field
 
-from forge.llm.factory import _DEFAULT_MODELS
+from forge.llm.factory import configured_model
 
 CLOUD_PROVIDERS = ("groq", "gemini", "deepseek")
 LOCAL_PROVIDERS = ("ollama", "fake")
@@ -36,13 +36,14 @@ class ProviderRoute(BaseModel):
     request_budget: Optional[int] = Field(default=None, description="Optional request budget cap")
 
 
-def resolve_model_for_provider(provider_name: str, explicit_model: Optional[str] = None) -> Optional[str]:
-    """Resolve the model for ``provider_name`` without hardcoding outdated ids."""
-    from forge.llm.factory import _DEFAULT_MODELS
-
-    if explicit_model:
-        return explicit_model
-    return _DEFAULT_MODELS.get(provider_name) or None
+def resolve_model_for_provider(
+    provider_name: str, explicit_model: Optional[str] = None, *, settings: Optional[Any] = None
+) -> Optional[str]:
+    """Resolve configured model IDs without carrying a primary model into fallback."""
+    return explicit_model or configured_model(
+        provider_name, settings,
+        allow_legacy_model=provider_name == getattr(settings, "llm_provider", None),
+    ) or None
 
 
 def _cloud_authorized(settings: Optional[Any] = None, cloud_flag: bool = False) -> bool:
@@ -80,7 +81,7 @@ def resolve_provider_route(
             mode="static-only",
             allowed=False,
             reason="static-only mode: LLM providers are disabled",
-            max_retries=int(getattr(settings, "llm_max_retries", 1) or 1) if settings else 1,
+            max_retries=int(getattr(settings, "llm_max_retries", 1)),
             request_budget=getattr(settings, "llm_max_requests", None) if settings else None,
         )
 
@@ -94,9 +95,9 @@ def resolve_provider_route(
 
     # Determine ordered candidate providers.
     if explicit_provider:
-        order = [explicit_provider]
+        order = [explicit_provider, *(fallback_order or [])]
     elif local_only:
-        order = list(LOCAL_PROVIDERS)
+        order = list(fallback_order) if fallback_order else list(LOCAL_PROVIDERS)
     elif mode == "cloud":
         order = list(fallback_order) if fallback_order else list(CLOUD_PROVIDERS)
     else:
@@ -124,7 +125,7 @@ def resolve_provider_route(
                     allowed=False,
                     reason=f"unknown provider '{name}'",
                     fallback_order=order,
-                    max_retries=int(getattr(settings, "llm_max_retries", 1) or 1) if settings else 1,
+                    max_retries=int(getattr(settings, "llm_max_retries", 1)),
                     request_budget=getattr(settings, "llm_max_requests", None) if settings else None,
                 )
             continue
@@ -136,11 +137,16 @@ def resolve_provider_route(
                     allowed=False,
                     reason=f"cloud provider '{name}' requires explicit --cloud authorization",
                     fallback_order=order,
-                    max_retries=int(getattr(settings, "llm_max_retries", 1) or 1) if settings else 1,
+                    max_retries=int(getattr(settings, "llm_max_retries", 1)),
                     request_budget=getattr(settings, "llm_max_requests", None) if settings else None,
                 )
             continue
         if local_only and name in CLOUD_PROVIDERS:
+            if name == explicit_provider:
+                return ProviderRoute(
+                    mode=mode, allowed=False, reason="local-only mode blocks cloud providers",
+                    fallback_order=order, request_budget=getattr(settings, "llm_max_requests", None),
+                )
             continue
         selected = name
         break
@@ -152,7 +158,7 @@ def resolve_provider_route(
             allowed=False,
             reason="local-only mode: no local provider available (ollama/fake)",
             fallback_order=order,
-            max_retries=int(getattr(settings, "llm_max_retries", 1) or 1) if settings else 1,
+            max_retries=int(getattr(settings, "llm_max_retries", 1)),
             request_budget=getattr(settings, "llm_max_requests", None) if settings else None,
         )
 
@@ -163,7 +169,7 @@ def resolve_provider_route(
                 allowed=False,
                 reason=f"cloud provider '{explicit_provider}' requires explicit --cloud authorization",
                 fallback_order=order,
-                max_retries=int(getattr(settings, "llm_max_retries", 1) or 1) if settings else 1,
+                max_retries=int(getattr(settings, "llm_max_retries", 1)),
                 request_budget=getattr(settings, "llm_max_requests", None) if settings else None,
             )
         if explicit_provider not in LOCAL_PROVIDERS:
@@ -172,11 +178,11 @@ def resolve_provider_route(
                 allowed=False,
                 reason=f"unknown provider '{explicit_provider}'",
                 fallback_order=order,
-                max_retries=int(getattr(settings, "llm_max_retries", 1) or 1) if settings else 1,
+                max_retries=int(getattr(settings, "llm_max_retries", 1)),
                 request_budget=getattr(settings, "llm_max_requests", None) if settings else None,
             )
 
-    model = resolve_model_for_provider(selected, explicit_model) if selected else None
+    model = resolve_model_for_provider(selected, explicit_model, settings=settings) if selected else None
     allowed = selected is not None
     reason = None if allowed else f"provider '{selected}' is not available (missing credentials or service)"
     return ProviderRoute(
@@ -186,6 +192,6 @@ def resolve_provider_route(
         allowed=allowed,
         reason=reason,
         fallback_order=order,
-        max_retries=int(getattr(settings, "llm_max_retries", 1) or 1) if settings else 1,
+        max_retries=int(getattr(settings, "llm_max_retries", 1)),
         request_budget=getattr(settings, "llm_max_requests", None) if settings else None,
     )

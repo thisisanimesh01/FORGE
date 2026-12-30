@@ -373,6 +373,8 @@ def check_docker_environment(docker_image: str = "python:3.11-slim") -> Diagnost
 
 def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds: float = 2.0) -> DiagnosticCheck:
     """Validate LLM provider configuration, credentials, local Ollama connectivity, and model availability."""
+    from forge.llm.factory import configured_model
+
     cfg = settings or get_settings()
 
     # 1. Enforce cloud fallback forbidden invariant
@@ -394,8 +396,8 @@ def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds
             name="LLM Provider (fake)",
             category=DiagnosticCategory.AVAILABLE_HEALTHY,
             is_healthy=True,
-            message=f"Deterministic offline mock active (Model: {cfg.llm_model or 'forge-fake-model'}, no network/credentials required).",
-            details={"provider": "fake", "model": cfg.llm_model or "forge-fake-model", "local": True},
+            message=f"Deterministic offline mock active (Model: {configured_model('fake', cfg)}, no network/credentials required).",
+            details={"provider": "fake", "model": configured_model("fake", cfg), "local": True},
         )
 
     # 3. Local Ollama Provider
@@ -403,7 +405,7 @@ def check_llm_provider(settings: Optional[ForgeSettings] = None, timeout_seconds
         from forge.llm.url_safety import URLSecurityError, validate_url_target
 
         base_url = cfg.ollama_base_url.rstrip("/")
-        req_model = cfg.llm_model or "qwen3:4b"
+        req_model = configured_model("ollama", cfg)
         tags_url = f"{base_url}/api/tags"
 
         class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

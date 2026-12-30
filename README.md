@@ -160,6 +160,13 @@ Behavior guarantees:
 forge provider import-credentials [--source /path/to/.env]
 ```
 
+Set `FORGE_PROVIDER_MODELS` to a JSON object keyed by provider, such as
+`{"ollama":"qwen2.5:3b"}`. An explicit `--model` takes precedence. In
+`inspect-path`, `FORGE_LLM_MAX_REQUESTS` caps completion HTTP requests across
+retries and fallback, and `FORGE_LLM_TIMEOUT_SECONDS` bounds the inference
+window. JSON output includes attempted models, request counts and reported
+token usage. See [provider reliability settings](docs/specs/local-ollama-structured-output.md#provider-transport-and-routing).
+
 ### End-to-End Orchestration Workflow
 Initiate an autonomous defect investigation:
 ```bash

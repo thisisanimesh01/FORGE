@@ -78,3 +78,28 @@ Created `tests/unit/test_structured_output_reliability.py` with 17 deterministic
 - **Repair Benchmarks**: 11/11 fixtures passed (100% outcome accuracy, 0 false fixes, 100% scope compliance).
 - **Review Benchmarks**: 10/10 fixtures passed.
 - **Code Quality**: `compileall` passed, `git diff --check` passed with 0 warnings/errors.
+
+## Provider transport and routing
+
+`FORGE_PROVIDER_MODELS` configures per-provider model IDs. Existing
+`FORGE_LLM_MODEL` remains available for the selected provider, and
+`--model` takes precedence. The diagnostics and provider factory use
+the same model overrides.
+
+`inspect-path` can try the next authorized entry in `--fallback-order`
+after an unavailable provider, rate limit, or invalid response contract.
+Local-only mode filters out cloud entries. Automatic cloud selection
+requires explicit cloud authorization and a model entry in
+`FORGE_VERIFIED_FREE_CLOUD_MODELS`, a JSON array of `provider=model`
+strings. Populate it only after verifying the account is free-only, the
+model has remaining quota, and its data terms permit the request. A
+listed key or model catalog response establishes access to metadata
+only. Cloud alternatives use their own canonical API endpoint.
+
+Transport retries and JSON format negotiation share the caller's
+deadline and HTTP attempt budget. A 429 with a usable `Retry-After`
+can retry when the delay fits both bounds. Per-attempt JSON includes the
+provider and model, observed HTTP request count and reported tokens.
+Catalog and connectivity probes are outside the completion request count.
+The credential importer loads allowlisted values into its own process
+and leaves the source file intact.

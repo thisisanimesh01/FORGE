@@ -56,6 +56,8 @@ class LLMRequest(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, ge=1)
     model: Optional[str] = Field(default=None, description="Override model identifier")
+    timeout_seconds: Optional[float] = Field(default=None, gt=0.0, allow_inf_nan=False)
+    max_transport_attempts: Optional[int] = Field(default=None, ge=1)
     response_format: Optional[Dict[str, Any]] = Field(
         default=None,
         description="Structured output format specification (e.g. json_object or json_schema)",
@@ -74,6 +76,9 @@ class LLMResponse(BaseModel):
     completion_tokens: int = Field(default=0, ge=0)
     total_tokens: int = Field(default=0, ge=0)
     model: str = Field(default="", description="Actual model that responded")
+    transport_attempts: int = Field(default=0, ge=0)
+    elapsed_seconds: Optional[float] = Field(default=None, ge=0.0)
+    response_format_used: Optional[str] = None
     extraction_error: Optional[str] = Field(
         default=None,
         description="Diagnostic explanation if tool call extraction from message content failed",

@@ -96,37 +96,27 @@ def extract_json_payload(content: str) -> Optional[Any]:
         lines = text.splitlines()
         kept = [ln for ln in lines if not ln.strip().startswith("```")]
         text = "\n".join(kept).strip()
-    start = text.find("{")
-    if start == -1:
-        start = text.find("[")
-    if start == -1:
+    openings = [index for index in (text.find("{"), text.find("[")) if index >= 0]
+    if not openings:
         return None
-    depth = 0
-    in_str = False
-    escape = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if escape:
-            escape = False
-            continue
-        if ch == "\\":
-            escape = True
-            continue
-        if ch == '"':
-            in_str = not in_str
-            continue
-        if in_str:
-            continue
-        if ch == "{" or ch == "[":
-            depth += 1
-        elif ch in "}]":
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[start : i + 1])
-                except json.JSONDecodeError:
-                    return None
-    return None
+
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value: str) -> None:
+        raise ValueError("invalid JSON constant")
+
+    try:
+        decoder = json.JSONDecoder(object_pairs_hook=unique_keys, parse_constant=reject_constant)
+        payload, _ = decoder.raw_decode(text, min(openings))
+        return payload
+    except (ValueError, RecursionError):
+        return None
 
 
 #: Prompt-injection markers that must never be honored in model output.
@@ -161,8 +151,8 @@ def parse_model_analysis_output(content: str) -> Tuple[Optional[ModelAnalysisOut
         return None, "model output payload must be a JSON object"
     try:
         contract = ModelAnalysisOutputContract.model_validate(payload)
-    except Exception as exc:
-        return None, f"model output failed contract validation: {exc}"
+    except ValueError:
+        return None, "model output failed contract validation"
     return contract, None
 
 

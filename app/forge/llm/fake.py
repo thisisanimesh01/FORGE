@@ -77,6 +77,14 @@ class FakeLLMProvider:
                 model=self.model_name,
             )
 
+        specification = (request.response_format or {}).get("json_schema") or {}
+        if specification.get("name") == "forge_model_analysis":
+            return LLMResponse(
+                content='{"execution":"mock","findings":[]}',
+                finish_reason="stop",
+                model=self.model_name,
+            )
+
         return LLMResponse(
             content="Static code inspection completed. No defects identified in provided context.",
             finish_reason="stop",
