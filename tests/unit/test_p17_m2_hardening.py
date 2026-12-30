@@ -384,3 +384,123 @@ def test_sandbox_unavailable_fails_closed_preserving_repo(tmp_path: Path) -> Non
     assert dossier.actual_verification_status == "SANDBOX_UNAVAILABLE"
     assert dossier.original_repository_integrity_ok is True
     assert compute_content_manifest_digest(repo_root) == before_dig
+
+
+def test_slow_provider_respects_session_deadline_and_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_root = tmp_path / "repo"
+    _init_repo(repo_root)
+    handoff, plan_result, root_cause, repair_plan, candidate_patch, patch_record, reg_artifact = _make_repair_inputs(repo_root)
+    handoff.repository_identity = SimpleNamespace(content_manifest_digest=handoff.repo_snapshot_digest)
+    handoff.finding_title = "wrong operator"
+    handoff.source_locations = []
+    root_cause.observed_behavior = "add(2, 1) returned 1"
+    repair_plan.candidate_strategies = []
+    repair_plan.rollback_plan = None
+    repair_plan.summary = "fix add"
+    repair_plan.affected_symbols = []
+    execution = SimpleNamespace(status="REPRODUCED")
+
+    class _SlowProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def generate(self, req: object) -> object:
+            self.calls += 1
+            time.sleep(2.0)
+            return SimpleNamespace(content="{}")
+
+    slow = _SlowProvider()
+    orch = P15RepairOrchestrator(
+        budget=P15RepairBudgetConfig(
+            max_attempts=2,
+            model_timeout_seconds=0.15,
+            verification_command_timeout_seconds=10.0,
+            total_session_timeout_seconds=2.0,
+        )
+    )
+    monkeypatch.setattr(
+        orch.repair_service,
+        "validate_reproduction_to_repair_handoff",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        orch.repair_service,
+        "build_repair_plan",
+        lambda *a, **k: repair_plan,
+    )
+    t0 = time.perf_counter()
+    session = orch.run_repair_session(
+        handoff,  # type: ignore[arg-type]
+        plan_result,  # type: ignore[arg-type]
+        execution,  # type: ignore[arg-type]
+        root_cause,  # type: ignore[arg-type]
+        repo_root,
+        provider=slow,  # type: ignore[arg-type]
+        provider_name="gemini",
+        model_name="slow-test",
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.2
+    assert session.status in {"TIMEOUT", "BLOCKED"}, (session.status, session.termination_reason)
+    assert slow.calls == 1, (session.status, session.termination_reason)
+    assert "deadline" in (session.termination_reason or "").lower()
+
+
+def test_contribution_orchestrator_runs_comprehensive_plan(tmp_path: Path) -> None:
+    from forge.publication.contribution_orchestrator import ContributionOrchestrator
+
+    repo_root = tmp_path / "repo"
+    _init_repo(repo_root)
+    handoff, plan_result, root_cause, repair_plan, candidate_patch, patch_record, reg_artifact = _make_repair_inputs(repo_root)
+
+    executed_cmds: list[list[str]] = []
+
+    class _RecordingSandbox:
+        def is_available(self) -> bool:
+            return True
+
+        def check_health(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run(self, req: object) -> SandboxResult:
+            executed_cmds.append(list(getattr(req, "command", [])))
+            return SandboxResult(
+                request_id=getattr(req, "request_id", "req_1"),
+                run_id=getattr(req, "run_id", "run_1"),
+                status=ExecutionStatus.SUCCEEDED,
+                exit_code=0,
+                stdout="1 passed\n",
+                stderr="",
+                duration_ms=5.0,
+                timed_out=False,
+            )
+
+    orch = ContributionOrchestrator.__new__(ContributionOrchestrator)
+    from forge.repair_verification.sandbox import VerificationSandbox
+    orch.sandbox = VerificationSandbox(sandbox=_RecordingSandbox())  # type: ignore[arg-type]
+
+    dossier = SimpleNamespace(
+        finding_id="f_1",
+        candidate_patch=patch_record,
+        regression_test_artifacts=reg_artifact,
+    )
+    from forge.repair_execution.patch_validator import compute_patch_digest
+    plan = SimpleNamespace(
+        plan_id="cplan_1",
+        patch_digest=compute_patch_digest(patch_record.unified_diff),
+        regression_test_digest=reg_artifact.test_digest,
+    )
+
+    ws_dir = tmp_path / "ws"
+    import shutil
+    shutil.copytree(repo_root, ws_dir)
+    staged = orch._apply_and_verify_patch(ws_dir, repo_root, dossier, plan)  # type: ignore[arg-type]
+    assert "app.py" in staged
+    assert reg_artifact.test_file in staged
+    # Must run regression test, py_compile, AND targeted existing test batch (tests/test_app.py)
+    assert any("py_compile" in c for c in executed_cmds)
+    assert any(reg_artifact.test_file in c for c in executed_cmds)
+    assert any(any("test_app.py" in arg for arg in c) for c in executed_cmds)

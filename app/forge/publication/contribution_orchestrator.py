@@ -551,44 +551,38 @@ class ContributionOrchestrator:
             reg_path.write_text(reg.test_code, encoding="utf-8")
             staged_files.append(reg.test_file)
 
-            # Re-run required verification in sandbox against exact final contribution tree
+            # Re-run comprehensive verification in sandbox against exact final contribution tree
             healthy, h_msg = self.sandbox.check_health()
             if not healthy:
                 raise RuntimeError(f"Sandbox unavailable for final contribution verification: {h_msg}")
-            compile_chk = SelectedCheck(
-                check_id="final_contrib_compile",
-                category=TestScopeCategory.REGRESSION,
-                command=["python", "-m", "py_compile", *allowed, reg.test_file],
-                target_files=allowed,
-                is_required=True,
-                rationale="Final contribution tree syntax compilation check.",
-            )
-            compile_res = self.sandbox.execute_check(
-                check=compile_chk,
-                workspace_path=ws_dir,
-                policy=VerificationPolicy(),
-                run_id=f"contrib_compile_{plan.plan_id}",
-            )
-            if compile_res.exit_code != 0:
-                raise RuntimeError("Final contribution tree compilation check failed.")
+            from types import SimpleNamespace
+            from forge.workflow.p15_orchestrator import build_comprehensive_verification_plan
 
-            chk = SelectedCheck(
-                check_id="final_contrib_reg",
-                category=TestScopeCategory.REGRESSION,
-                command=["pytest", "-q", "--tb=short", "-p", "no:cacheprovider", reg.test_file],
-                target_files=allowed,
-                is_required=True,
-                rationale="Final contribution tree verification.",
-            )
-            sbx_res = self.sandbox.execute_check(
-                check=chk,
-                workspace_path=ws_dir,
+            comp_plan = build_comprehensive_verification_plan(
+                handoff=SimpleNamespace(finding_id=dossier.finding_id, affected_files=allowed),  # type: ignore[arg-type]
+                regression_test=reg,
+                repo_root=ws_dir,
                 policy=VerificationPolicy(),
-                run_id=f"contrib_{plan.plan_id}",
             )
-            parsed = PytestResultParser.parse_result(check=chk, sandbox_res=sbx_res)
-            if parsed.outcome != CheckOutcome.PASSED:
-                raise RuntimeError(f"Final contribution verification failed ({parsed.outcome.value}).")
+            if not comp_plan.selected_checks:
+                raise RuntimeError("Comprehensive verification plan produced no checks.")
+
+            executed_ids: List[str] = []
+            for chk in comp_plan.selected_checks:
+                sbx_res = self.sandbox.execute_check(
+                    check=chk,
+                    workspace_path=ws_dir,
+                    policy=VerificationPolicy(),
+                    run_id=f"contrib_{plan.plan_id}_{chk.check_id}",
+                )
+                parsed = PytestResultParser.parse_result(check=chk, sandbox_res=sbx_res)
+                executed_ids.append(parsed.check_id)
+                if chk.is_required and parsed.outcome != CheckOutcome.PASSED:
+                    raise RuntimeError(
+                        f"Required final contribution check '{chk.check_id}' failed ({parsed.outcome.value})."
+                    )
+            if executed_ids != [c.check_id for c in comp_plan.selected_checks]:
+                raise RuntimeError("Final contribution verification check IDs mismatch.")
 
         return sorted(set(staged_files))
 
