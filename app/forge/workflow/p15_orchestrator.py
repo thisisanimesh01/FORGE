@@ -216,15 +216,21 @@ def build_comprehensive_verification_plan(
     module_index = _module_index(repo_root)
     node_ids: List[str] = []
     seen_nodes: set[str] = set()
+    file_reaches: Dict[str, bool] = {}
     for test in discover_tests(repo_root):
-        test_path = repo_root / test["file"]
-        if any(_test_reaches_source(test_path, af, repo_root, module_index) for af in handoff.affected_files):
+        tfile = test["file"]
+        reaches = file_reaches.get(tfile)
+        if reaches is None:
+            test_path = repo_root / tfile
+            reaches = any(_test_reaches_source(test_path, af, repo_root, module_index) for af in handoff.affected_files)
+            file_reaches[tfile] = reaches
+        if reaches:
             nid = test["node_id"]
             if nid not in seen_nodes:
                 seen_nodes.add(nid)
                 node_ids.append(nid)
 
-    batch_size = 25
+    batch_size = 120
     for idx in range(0, len(node_ids), batch_size):
         batch = node_ids[idx : idx + batch_size]
         batch_num = (idx // batch_size) + 1
@@ -373,7 +379,7 @@ class P15RepairOrchestrator:
         if existing_session is not None:
             if existing_session.repository_snapshot_digest != baseline_snapshot_digest:
                 raise ValueError("Cannot resume repair session: repository snapshot digest changed.")
-            if existing_session.status in {"VERIFIED_FIXED", "EXHAUSTED", "BLOCKED"}:
+            if existing_session.status in {"VERIFIED_FIXED", "EXHAUSTED", "BLOCKED", "TIMEOUT"}:
                 return existing_session
             session = existing_session.model_copy(deep=True)
         else:
@@ -393,8 +399,12 @@ class P15RepairOrchestrator:
             )
             self.persist_repair_session(handoff, session)
 
+        consumed_prior_s = max(0.0, session.total_duration_ms / 1000.0)
+        remaining_budget_s = max(0.0, self.budget.total_session_timeout_seconds - consumed_prior_s)
+        session_deadline = time.monotonic() + remaining_budget_s
+
         policy = VerificationPolicy(
-            timeout_seconds=int(min(600, max(5, self.budget.verification_command_timeout_seconds))),
+            timeout_seconds=int(min(600, max(1, self.budget.verification_command_timeout_seconds))),
         )
         feedback: Optional[str] = (
             session.attempts[-1].sanitized_feedback if session.attempts else None
@@ -406,9 +416,8 @@ class P15RepairOrchestrator:
                 session.termination_reason = "Repair session cancelled by operator."
                 break
 
-            elapsed_session = time.perf_counter() - session_t0
-            if elapsed_session > self.budget.total_session_timeout_seconds:
-                session.status = "EXHAUSTED"
+            if time.monotonic() >= session_deadline:
+                session.status = "TIMEOUT"
                 session.termination_reason = "Total repair session timeout budget exceeded."
                 break
 
@@ -570,12 +579,13 @@ class P15RepairOrchestrator:
 
             # 4. Run isolated before-and-after verification executing comp_plan
             v_t0 = time.perf_counter()
-            if (time.perf_counter() - session_t0) >= self.budget.total_session_timeout_seconds:
-                session.status = "EXHAUSTED"
+            remaining_for_verif = session_deadline - time.monotonic()
+            if remaining_for_verif <= 0:
+                session.status = "TIMEOUT"
                 session.termination_reason = "Total session timeout exceeded before verification."
                 break
             verif_policy = VerificationPolicy(
-                timeout_seconds=max(1, int(self.budget.verification_command_timeout_seconds)),
+                timeout_seconds=max(1, min(int(self.budget.verification_command_timeout_seconds), int(remaining_for_verif))),
                 network_disabled=policy.network_disabled if policy else True,
                 memory_limit_mb=policy.memory_limit_mb if policy else 512,
                 cpu_quota=policy.cpu_quota if policy else 1.0,
@@ -594,6 +604,7 @@ class P15RepairOrchestrator:
                 policy=verif_policy,
                 checks_override=comp_plan.selected_checks,
                 baseline_cache=getattr(self, "_baseline_cache", None),
+                deadline_monotonic=session_deadline,
             )
             verif_ms = (time.perf_counter() - v_t0) * 1000.0
 
@@ -632,11 +643,17 @@ class P15RepairOrchestrator:
             session.attempts.append(rec)
             session.remaining_attempts -= 1
             session.final_dossier = dossier
+            session.total_duration_ms = round((consumed_prior_s + (time.perf_counter() - session_t0)) * 1000.0, 2)
 
             if dossier.actual_verification_status == "VERIFIED_FIXED":
                 session.status = "VERIFIED_FIXED"
                 session.termination_reason = f"Verified fixed on attempt #{attempt_num}."
                 self.repair_service.persist_repair_dossier(handoff, dossier)
+                break
+
+            if time.monotonic() >= session_deadline and cause == P15FailureCause.TIMEOUT:
+                session.status = "TIMEOUT"
+                session.termination_reason = dossier.failure_reason or "Total repair session timeout budget exceeded."
                 break
 
             if cause not in _RETRYABLE_CAUSES:
@@ -656,7 +673,7 @@ class P15RepairOrchestrator:
                 f"Exhausted {self.budget.max_attempts} repair attempt(s) without verified fix."
             )
 
-        session.total_duration_ms = round((time.perf_counter() - session_t0) * 1000.0, 2)
+        session.total_duration_ms = round((consumed_prior_s + (time.perf_counter() - session_t0)) * 1000.0, 2)
         session.peak_process_rss_bytes = _process_peak_rss_bytes()
         session.updated_at = datetime.now(timezone.utc).isoformat()
         if session.final_dossier is not None and session.status != "VERIFIED_FIXED":

@@ -13,6 +13,7 @@ from enum import Enum
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tempfile
@@ -726,6 +727,39 @@ class ContributionLifecycleOrchestrator:
                 )
             self.persist_lifecycle(session)
 
+    @staticmethod
+    def _validate_followup_extra_test(
+        *,
+        extra_test_file: str,
+        extra_test_code: str,
+        ws_dir: Path,
+        repo_root: Path,
+        affected_files: List[str],
+    ) -> Tuple[bool, Optional[str]]:
+        et_rel = extra_test_file.strip()
+        if et_rel.startswith(".github/workflows") or et_rel.startswith(".git"):
+            return False, "Cannot modify GitHub Actions workflows or git internals."
+        if is_protected_path(et_rel, base_dir=ws_dir) or is_protected_name(Path(et_rel).name):
+            return False, f"Forbidden protected file '{et_rel}'."
+        et_name = Path(et_rel).name
+        if not et_rel.endswith(".py") or not (et_name.startswith("test_") or et_name.endswith("_test.py")):
+            return False, f"Follow-up test '{et_rel}' must be a valid pytest test file."
+        from forge.workflow.p15_repair import _validate_regression_test_code
+
+        valid_code, _, code_errs = _validate_regression_test_code(
+            extra_test_code,
+            affected_files=affected_files,
+            is_syntax_defect=False,
+        )
+        if not valid_code:
+            return False, f"Follow-up test failed static safety/quality validation: {'; '.join(code_errs)}"
+        if re.search(r"^\s*assert\s+True\s*$", extra_test_code, re.MULTILINE):
+            return False, "Follow-up test contains unconditional 'assert True'."
+        et_path = assert_contained_path(ws_dir / et_rel, ws_dir)
+        if et_path.exists() or (repo_root / et_rel).exists():
+            return False, f"Follow-up test '{et_rel}' would overwrite an existing file."
+        return True, None
+
     def _verify_and_push_followup(
         self,
         *,
@@ -830,6 +864,11 @@ class ContributionLifecycleOrchestrator:
                 )
                 if not f_out.success:
                     return False, None, f"Follow-up patch rejected: {'; '.join(f_out.errors)}"
+                if (
+                    dossier.regression_test_artifacts is not None
+                    and dossier.regression_test_artifacts.test_file in f_out.modified_files
+                ):
+                    return False, None, "Follow-up patch cannot modify or delete the original regression test."
                 staged_files.extend(f_out.modified_files)
             if dossier.candidate_patch is not None:
                 staged_files.extend(dossier.candidate_patch.affected_files)
@@ -840,15 +879,21 @@ class ContributionLifecycleOrchestrator:
             if dossier.regression_test_artifacts is not None:
                 test_files_to_run.append(dossier.regression_test_artifacts.test_file)
             if candidate.extra_test_file and candidate.extra_test_code:
-                if candidate.extra_test_file.startswith(".github/workflows"):
-                    return False, None, "Cannot modify GitHub Actions workflows."
-                et_path = assert_contained_path(ws_dir / candidate.extra_test_file, ws_dir)
-                if et_path.exists() or (repo_root / candidate.extra_test_file).exists():
-                    return False, None, f"Follow-up test '{candidate.extra_test_file}' would overwrite an existing file."
+                et_rel = candidate.extra_test_file.strip()
+                ok_et, et_err = self._validate_followup_extra_test(
+                    extra_test_file=et_rel,
+                    extra_test_code=candidate.extra_test_code,
+                    ws_dir=ws_dir,
+                    repo_root=repo_root,
+                    affected_files=list(dossier.candidate_patch.affected_files) if dossier.candidate_patch else [],
+                )
+                if not ok_et:
+                    return False, None, et_err
+                et_path = assert_contained_path(ws_dir / et_rel, ws_dir)
                 et_path.parent.mkdir(parents=True, exist_ok=True)
                 et_path.write_text(candidate.extra_test_code, encoding="utf-8")
-                staged_files.append(candidate.extra_test_file)
-                test_files_to_run.append(candidate.extra_test_file)
+                staged_files.append(et_rel)
+                test_files_to_run.append(et_rel)
 
             # Verify in sandbox: compilation + original defect remains fixed + new tests pass
             healthy, h_msg = self.sandbox.check_health()

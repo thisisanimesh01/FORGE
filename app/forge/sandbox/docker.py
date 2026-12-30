@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,6 +31,10 @@ from forge.sandbox.policy import validate_sandbox_request, PolicyViolationError
 
 
 _DEFAULT_BINARY = object()
+_HEALTH_CACHE_TTL_SECONDS = 30.0
+_HEALTH_CACHE_LOCK = threading.Lock()
+# Maps (docker_binary, docker_image) -> (monotonic_ts, healthy, message, image_digest)
+_HEALTH_CACHE: Dict[Tuple[str, str], Tuple[float, bool, str, str]] = {}
 
 
 class DockerSandbox:
@@ -44,6 +48,7 @@ class DockerSandbox:
         settings = get_settings()
         raw_image = docker_image or settings.docker_image
         self.docker_image = self.validate_image(raw_image)
+        self.image_digest: str = ""
         if docker_binary is _DEFAULT_BINARY:
             self.docker_binary = shutil.which("docker")
         else:
@@ -78,10 +83,21 @@ class DockerSandbox:
         healthy, _ = self.check_health()
         return healthy
 
-    def check_health(self) -> Tuple[bool, str]:
+    def check_health(self, *, use_cache: bool = True) -> Tuple[bool, str]:
         """Verify Docker executable, daemon status, socket permissions, and local sandbox image availability."""
         if not self.docker_binary:
             return False, "Docker binary not found in PATH"
+
+        cache_key = (str(self.docker_binary), self.docker_image)
+        if use_cache:
+            with _HEALTH_CACHE_LOCK:
+                cached = _HEALTH_CACHE.get(cache_key)
+                if cached is not None:
+                    ts, ok, msg, digest = cached
+                    if ok and (time.monotonic() - ts) < _HEALTH_CACHE_TTL_SECONDS:
+                        if digest:
+                            self.image_digest = digest
+                        return ok, msg
 
         try:
             res = subprocess.run(
@@ -100,20 +116,26 @@ class DockerSandbox:
                 return False, f"Docker daemon unavailable: {err_msg}"
             version = res.stdout.strip()
 
-            # Check if sandbox image is cached locally in Docker daemon
+            # Check if sandbox image is cached locally in Docker daemon and capture immutable ID
+            image_digest = ""
             try:
                 img_res = subprocess.run(
-                    [self.docker_binary, "image", "inspect", self.docker_image],
+                    [self.docker_binary, "image", "inspect", "--format", "{{.Id}}", self.docker_image],
                     capture_output=True,
                     text=True,
                     timeout=15.0,
                 )
                 if img_res.returncode != 0:
                     return False, f"Docker daemon reachable (Version: {version}), but sandbox image '{self.docker_image}' is not in local cache (run 'docker pull {self.docker_image}')"
+                image_digest = img_res.stdout.strip()
+                self.image_digest = image_digest
             except Exception:
                 pass
 
-            return True, f"Docker daemon reachable (Version: {version}, Image: {self.docker_image})"
+            msg = f"Docker daemon reachable (Version: {version}, Image: {self.docker_image})"
+            with _HEALTH_CACHE_LOCK:
+                _HEALTH_CACHE[cache_key] = (time.monotonic(), True, msg, image_digest)
+            return True, msg
         except subprocess.TimeoutExpired:
             return False, "Docker info check timed out"
         except Exception as e:
@@ -298,6 +320,8 @@ class DockerSandbox:
             status = ExecutionStatus.RUNTIME_ERROR
             failure_class = FailureClassification.CONTAINER_ERROR
             error_msg = f"Container execution error: {exc}"
+            with _HEALTH_CACHE_LOCK:
+                _HEALTH_CACHE.pop((str(self.docker_binary), self.docker_image), None)
         finally:
             self._cleanup_container(container_name)
 

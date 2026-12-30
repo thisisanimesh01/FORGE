@@ -22,12 +22,16 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
+
+_BASELINE_CACHE_LOCK = threading.Lock()
 
 from forge.analysis.evidence import create_evidence, normalize_relative_path
 from forge.config import redact_secrets
@@ -1008,6 +1012,7 @@ class P15RepairService:
         policy: Optional[VerificationPolicy] = None,
         checks_override: Optional[List[SelectedCheck]] = None,
         baseline_cache: Optional[Dict[str, List[CheckExecutionResult]]] = None,
+        deadline_monotonic: Optional[float] = None,
     ) -> P15RepairDossier:
         """Apply patch in isolated workspace and run before-and-after sandbox verification."""
         repo_root = Path(repo_root).resolve()
@@ -1141,33 +1146,85 @@ class P15RepairService:
                 if checks_override is not None
                 else self._build_verification_checks(handoff, regression_test, repo_root)
             )
-            sandbox_image = getattr(self.sandbox.sandbox, "image", "python:3.11-slim")
+            sandbox_inner = getattr(self.sandbox, "sandbox", self.sandbox)
+            sandbox_image = getattr(sandbox_inner, "docker_image", getattr(sandbox_inner, "image", "python:3.11-slim"))
+            sandbox_digest = getattr(sandbox_inner, "image_digest", "")
+            sandbox_type = type(sandbox_inner).__name__
+            effective_env = ("PYTHONPATH", "src:." if (repo_root / "src").is_dir() else ".")
             reg_digest = regression_test.test_digest or hashlib.sha256(
                 regression_test.test_code.encode("utf-8")
             ).hexdigest()
+            check_specs = tuple(
+                (c.check_id, c.category.value, tuple(c.command), tuple(c.target_files), c.is_required)
+                for c in checks
+            )
+            policy_spec = (
+                active_policy.timeout_seconds,
+                active_policy.network_disabled,
+                active_policy.memory_limit_mb,
+                active_policy.cpu_quota,
+                active_policy.pids_limit,
+                tuple(active_policy.allowed_executables),
+            )
             cache_key = hashlib.sha256(
-                str(
+                repr(
                     (
                         workspace.baseline_tree_digest,
                         reg_digest,
-                        tuple(tuple(c.command) for c in checks),
+                        check_specs,
                         sandbox_image,
-                        active_policy.timeout_seconds,
-                        active_policy.network_disabled,
+                        sandbox_digest,
+                        sandbox_type,
+                        sys.version_info[:2],
+                        effective_env,
+                        policy_spec,
                     )
                 ).encode("utf-8")
             ).hexdigest()
 
-            if baseline_cache is not None and cache_key in baseline_cache:
-                base_results = list(baseline_cache[cache_key])
+            expected_ids = [c.check_id for c in checks]
+            cached_base: Optional[List[CheckExecutionResult]] = None
+            if baseline_cache is not None:
+                with _BASELINE_CACHE_LOCK:
+                    raw_cached = baseline_cache.get(cache_key)
+                    if raw_cached is not None and len(raw_cached) == len(checks):
+                        if [r.check_id for r in raw_cached] == expected_ids and all(
+                            r.outcome not in {CheckOutcome.TIMEOUT, CheckOutcome.CRASH}
+                            for r in raw_cached
+                        ):
+                            cached_base = [r.model_copy(deep=True) for r in raw_cached]
+
+            if cached_base is not None:
+                base_results = cached_base
                 base_invocations = 0
             else:
-                base_results = self._run_checks(checks, baseline_temp, active_policy, f"base_{workspace.workspace_id}")
+                base_results = self._run_checks(
+                    checks,
+                    baseline_temp,
+                    active_policy,
+                    f"base_{workspace.workspace_id}",
+                    deadline_monotonic=deadline_monotonic,
+                )
                 base_invocations = len(checks)
-                if baseline_cache is not None:
-                    baseline_cache[cache_key] = list(base_results)
+                if (
+                    baseline_cache is not None
+                    and len(base_results) == len(checks)
+                    and [r.check_id for r in base_results] == expected_ids
+                    and all(
+                        r.outcome not in {CheckOutcome.TIMEOUT, CheckOutcome.CRASH}
+                        for r in base_results
+                    )
+                ):
+                    with _BASELINE_CACHE_LOCK:
+                        baseline_cache[cache_key] = [r.model_copy(deep=True) for r in base_results]
 
-            rep_results = self._run_checks(checks, ws_path, active_policy, f"rep_{workspace.workspace_id}")
+            rep_results = self._run_checks(
+                checks,
+                ws_path,
+                active_policy,
+                f"rep_{workspace.workspace_id}",
+                deadline_monotonic=deadline_monotonic,
+            )
             rep_invocations = len(checks)
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -1298,7 +1355,7 @@ class P15RepairService:
         regression_test: P15RegressionTestArtifact,
         repo_root: Path,
         *,
-        batch_size: int = 25,
+        batch_size: int = 120,
     ) -> List[SelectedCheck]:
         checks: List[SelectedCheck] = [
             SelectedCheck(
@@ -1319,9 +1376,15 @@ class P15RepairService:
         module_index = _module_index(repo_root)
         node_ids: List[str] = []
         seen_nodes: set[str] = set()
+        file_reaches: Dict[str, bool] = {}
         for test in discover_tests(repo_root):
-            test_path = repo_root / test["file"]
-            if any(_test_reaches_source(test_path, af, repo_root, module_index) for af in handoff.affected_files):
+            tfile = test["file"]
+            reaches = file_reaches.get(tfile)
+            if reaches is None:
+                test_path = repo_root / tfile
+                reaches = any(_test_reaches_source(test_path, af, repo_root, module_index) for af in handoff.affected_files)
+                file_reaches[tfile] = reaches
+            if reaches:
                 nid = test["node_id"]
                 if nid not in seen_nodes:
                     seen_nodes.add(nid)
@@ -1353,13 +1416,35 @@ class P15RepairService:
         workspace_path: Path,
         policy: VerificationPolicy,
         run_id: str,
+        *,
+        deadline_monotonic: Optional[float] = None,
     ) -> List[CheckExecutionResult]:
         results: List[CheckExecutionResult] = []
         for chk in checks:
+            effective_policy = policy
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - time.monotonic()
+                if remaining <= 0:
+                    results.append(
+                        CheckExecutionResult(
+                            check_id=chk.check_id,
+                            category=chk.category,
+                            command=chk.command,
+                            outcome=CheckOutcome.TIMEOUT,
+                            exit_code=None,
+                            duration_ms=0.0,
+                            timeout=True,
+                            raw_output_snippet="Session execution deadline exceeded before check started.",
+                        )
+                    )
+                    continue
+                clamped_timeout = max(1, min(policy.timeout_seconds, int(remaining)))
+                if clamped_timeout != policy.timeout_seconds:
+                    effective_policy = policy.model_copy(update={"timeout_seconds": clamped_timeout})
             sbx_res = self.sandbox.execute_check(
                 check=chk,
                 workspace_path=workspace_path,
-                policy=policy,
+                policy=effective_policy,
                 run_id=run_id,
             )
             results.append(PytestResultParser.parse_result(check=chk, sandbox_res=sbx_res))
@@ -1376,6 +1461,11 @@ class P15RepairService:
         is_syntax_defect: bool = False,
         affected_files: Optional[List[str]] = None,
     ) -> Tuple[str, Optional[str]]:
+        if checks is not None and (
+            len(rep_results) != len(checks)
+            or [r.check_id for r in rep_results] != [c.check_id for c in checks]
+        ):
+            return "INCONCLUSIVE", "Verification result check IDs do not match selected checks."
         if base_reg_chk.outcome in {CheckOutcome.TIMEOUT, CheckOutcome.CRASH}:
             return "INCONCLUSIVE", f"Baseline regression check inconclusive ({base_reg_chk.outcome.value})."
         base_snippet = base_reg_chk.raw_output_snippet or ""
