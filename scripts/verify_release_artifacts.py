@@ -20,7 +20,7 @@ import tarfile
 from typing import Dict, List, Optional
 import zipfile
 
-EXPECTED_VERSION = "0.1.0b1"
+EXPECTED_VERSION = "0.2.0b1"
 
 FORBIDDEN_ARCHIVE_PATTERNS = [
     re.compile(r"(^|/)\.env($|\.(?!example)[a-zA-Z0-9_\-]+$)"),
