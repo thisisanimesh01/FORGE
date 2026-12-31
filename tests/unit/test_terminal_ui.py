@@ -80,7 +80,9 @@ def test_no_color_and_dumb_term_emit_no_ansi(monkeypatch):
 
 
 def test_narrow_terminal_renders_cleanly(monkeypatch):
-    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): SimpleNamespace(columns=48, lines=24))
+    import os
+
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((48, 24)))
     buf = io.StringIO()
     ui = ForgeTerminalUI(stream=buf, force_plain=True)
     assert ui.is_narrow is True
