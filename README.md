@@ -155,6 +155,7 @@ Available flags on `forge inspect-path <path>` (and `forge <path>`):
 - `--fallback-order a,b`: operator-configured fallback ordering.
 - `--detailed` / `--verbose` / `-v`: display the full architecture, symbol, and diagnostic Markdown report instead of the concise interactive summary.
 - `--resume <run_id>`: resume a persisted selection handoff and workflow from the local store without re-running discovery.
+- `--dry-run`: keep contribution preparation in dry-run mode without prompting for external publication.
 - `--json`: emit the analysis result as JSON without interactive prompts.
 
 ### CWD-Independent Configuration & State Directory

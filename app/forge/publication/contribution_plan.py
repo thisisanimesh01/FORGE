@@ -232,11 +232,21 @@ def build_contribution_plan(
     pr_title = f"fix: {dossier.repair_strategy.title[:68]}"
     issue_ref = f"\n\nCloses #{linked_issue_number}" if linked_issue_number else ""
     expected_desc = (dossier.repair_strategy.expected_behavior or "").strip()
+    is_syntax_fix = (
+        "syntax" in dossier.repair_strategy.title.lower()
+        or "syntax" in dossier.repair_strategy.description.lower()
+    )
     if "fails at" in expected_desc.lower() or "failing" in expected_desc.lower() or not expected_desc:
-        expected_desc = (
-            f"The affected code ({affected}) should behave according to its intended contract "
-            f"and pass the verified regression test (`{reg_file}`): {dossier.repair_strategy.description}"
-        )
+        if is_syntax_fix:
+            expected_desc = (
+                f"The affected Python file(s) ({affected}) should parse and compile without SyntaxError "
+                f"and pass the verified regression test (`{reg_file}`)."
+            )
+        else:
+            expected_desc = (
+                f"The affected code ({affected}) should behave according to its intended contract "
+                f"and pass the verified regression test (`{reg_file}`): {dossier.repair_strategy.description}"
+            )
     pr_body = (
         f"## Problem & Root Cause\n"
         f"{dossier.repair_strategy.description}\n\n"

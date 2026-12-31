@@ -130,10 +130,18 @@ def _format_contribution_lines(
         reasons = elig.get("reasons") or []
         lines.append(f"Contribution eligibility: {decision}")
         if c_sess is not None:
-            lines.append(
-                f"Contribution preparation: stage={c_sess.get('stage', 'unknown')} "
-                "(dry-run; no external publication)"
-            )
+            stage_val = c_sess.get("stage", "unknown")
+            if stage_val == "HANDOFF_READY" or c_sess.get("pr_url"):
+                lines.append(f"Contribution publication: stage={stage_val} (PR not auto-merged)")
+            else:
+                lines.append(
+                    f"Contribution preparation: stage={stage_val} "
+                    "(dry-run; no external publication)"
+                )
+            if c_sess.get("pr_url"):
+                lines.append(f"  PR URL: {c_sess['pr_url']}")
+            if c_sess.get("commit_sha"):
+                lines.append(f"  Published commit: {c_sess['commit_sha'][:12]}")
             if c_sess.get("errors"):
                 lines.append(f"  Preparation notes: {'; '.join(str(e) for e in c_sess['errors'])}")
         elif decision == "INCONCLUSIVE" and any(
@@ -175,6 +183,150 @@ def _format_contribution_lines(
             lines.append(f"Contribution preparation: blocked (verification status={status})")
             lines.append("Authorization: verified repair and explicit operator approval required")
     return lines
+
+
+def _run_interactive_contribution_approval(
+    *,
+    dossier: Any,
+    elig: Any,
+    c_plan: Any,
+    c_sess: Any,
+    repo_root: Path,
+    store: Any,
+    dry_run: bool = False,
+    input_stream: Optional[Any] = None,
+) -> Any:
+    """Display verified repair & contribution plan details and prompt for explicit approval.
+
+    Preserves dry-run behavior when ``dry_run=True`` or when the operator declines
+    or cancels. Never automatically merges any created PR.
+    """
+    from datetime import datetime, timedelta, timezone
+    import uuid
+
+    from forge.publication.contribution_orchestrator import ContributionOrchestrator
+    from forge.publication.contribution_plan import ContributionAuthorization
+
+    stream = input_stream if input_stream is not None else sys.stdin
+
+    typer.echo("")
+    typer.echo("=== Contribution Review ===")
+    patch = getattr(dossier, "candidate_patch", None)
+    affected = getattr(patch, "affected_files", []) if patch is not None else []
+    diff_text = (getattr(patch, "unified_diff", "") or "").strip() if patch is not None else ""
+    typer.echo(f"Source changes ({', '.join(affected) or 'unknown'}):")
+    if diff_text:
+        diff_lines = diff_text.splitlines()
+        for ln in diff_lines[:30]:
+            typer.echo(f"  {ln}")
+        if len(diff_lines) > 30:
+            typer.echo(f"  ... ({len(diff_lines) - 30} more lines)")
+
+    ba = getattr(dossier, "before_and_after_results", None)
+    if ba is not None:
+        base = getattr(ba, "baseline_failure_evidence", None)
+        patched = getattr(ba, "patched_passing_evidence", None)
+        reg_class = getattr(ba, "regression_classification", None)
+        typer.echo("Regression test results:")
+        if base is not None:
+            typer.echo(
+                f"  Baseline: {base.outcome} (passed={base.tests_passed}, "
+                f"failed={base.tests_failed}, errored={base.tests_errored})"
+            )
+        if patched is not None:
+            typer.echo(
+                f"  Patched:  {patched.outcome} (passed={patched.tests_passed}, "
+                f"failed={patched.tests_failed}, errored={patched.tests_errored})"
+            )
+        if reg_class:
+            typer.echo(f"  Regression check: {reg_class}")
+
+    upstream_full = getattr(c_plan, "upstream_full_name", "unknown")
+    target_branch = getattr(c_plan, "target_branch", "main")
+    pr_title = getattr(c_plan, "proposed_pr_title", "N/A")
+    plan_digest = getattr(c_plan, "plan_digest", "") or ""
+    expected_ops = getattr(c_plan, "expected_operations", None) or []
+    dco_req = bool(getattr(c_plan, "dco_required", False))
+    cla_req = bool(getattr(c_plan, "cla_required", False))
+    issue_first_req = bool(getattr(c_plan, "issue_first_required", False))
+    policy_conds = getattr(c_plan, "policy_conditions", None) or []
+
+    typer.echo(f"Target repository & branch: {upstream_full} ({target_branch})")
+    typer.echo(f"Proposed PR title: {pr_title}")
+    if plan_digest:
+        typer.echo(f"Plan digest: {plan_digest}")
+    if expected_ops:
+        typer.echo(f"Required permissions/operations: {', '.join(expected_ops)}")
+    conds: List[str] = []
+    if dco_req:
+        conds.append("DCO sign-off required")
+    if cla_req:
+        conds.append("CLA required")
+    if issue_first_req:
+        conds.append("Linked issue required")
+    conds.extend(str(c) for c in policy_conds)
+    if conds:
+        typer.echo(f"Contribution conditions: {', '.join(conds)}")
+
+    if dry_run:
+        typer.echo("Dry-run mode: external publication skipped (session remains PREPARED).")
+        return c_sess
+
+    def _ask(prompt_text: str) -> bool:
+        typer.echo(prompt_text, nl=False)
+        try:
+            line = stream.readline()
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if not line:
+            return False
+        return line.strip().lower() in {"y", "yes"}
+
+    if not _ask(f"Approve and publish contribution plan {plan_digest[:12]}? [y/N]: "):
+        typer.echo("Contribution publication cancelled (kept in dry-run PREPARED stage).")
+        return c_sess
+
+    dco_ok = True
+    if dco_req:
+        dco_ok = _ask("DCO sign-off is required. Certify DCO compliance? [y/N]: ")
+        if not dco_ok:
+            typer.echo("Contribution publication cancelled (DCO certification declined).")
+            return c_sess
+
+    cla_ok = True
+    if cla_req:
+        cla_ok = _ask("CLA is required. Certify CLA compliance? [y/N]: ")
+        if not cla_ok:
+            typer.echo("Contribution publication cancelled (CLA certification declined).")
+            return c_sess
+
+    auth = ContributionAuthorization(
+        approval_id=f"cauth_{uuid.uuid4().hex[:12]}",
+        plan_id=c_plan.plan_id,
+        plan_digest=plan_digest,
+        account_login=c_plan.account_login,
+        upstream_full_name=upstream_full,
+        allowed_operations=set(expected_ops),
+        approver_identity=c_plan.account_login,
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+        operator_dco_certified=dco_ok if dco_req else False,
+        operator_cla_certified=cla_ok if cla_req else False,
+    )
+    updated_sess = ContributionOrchestrator(store=store).execute_plan(
+        plan=c_plan,
+        dossier=dossier,
+        eligibility=elig,
+        repo_root=repo_root,
+        authorization=auth,
+        dry_run=False,
+        existing_session=c_sess,
+    )
+    typer.echo(f"Publication status: {updated_sess.stage.value}")
+    if updated_sess.pr_url:
+        typer.echo(f"PR URL: {updated_sess.pr_url} (never auto-merged)")
+    for err in updated_sess.errors:
+        typer.echo(f"Publication note: {err}")
+    return updated_sess
 
 
 @dataclass
@@ -486,6 +638,11 @@ def inspect_path(
         "--resume",
         help="Resume a persisted run ID instead of running new discovery",
     ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Keep contribution preparation in dry-run mode without prompting for external publication",
+    ),
     provider: Optional[str] = typer.Option(
         None, "--provider", help="Explicit provider name (fake, ollama, groq, gemini, deepseek)"
     ),
@@ -524,6 +681,7 @@ def inspect_path(
             cloud=cloud,
             fallback_order=fallback_list,
             json_output=json_output,
+            dry_run=dry_run,
         )
     else:
         result = _run_unified_cli(
@@ -536,6 +694,7 @@ def inspect_path(
             cloud=cloud,
             fallback_order=fallback_list,
             json_output=json_output,
+            dry_run=dry_run,
         )
     if json_output:
         typer.echo(result.to_json())
@@ -759,6 +918,7 @@ def _run_unified_cli(
     cloud: bool = False,
     fallback_order: Optional[List[str]] = None,
     json_output: bool = False,
+    dry_run: bool = False,
 ) -> AnalysisResult:
     """Run the unified single-command CLI workflow.
 
@@ -1317,6 +1477,16 @@ def _run_unified_cli(
                                             repo_root=Path(path),
                                             dry_run=True,
                                         )
+                                        if not json_output:
+                                            c_sess = _run_interactive_contribution_approval(
+                                                dossier=repair_session.final_dossier,
+                                                elig=elig,
+                                                c_plan=c_plan,
+                                                c_sess=c_sess,
+                                                repo_root=Path(path),
+                                                store=store,
+                                                dry_run=dry_run,
+                                            )
                                         contribution_plan_payload = c_plan.model_dump(mode="json")
                                         contribution_session_payload = c_sess.model_dump(mode="json")
                                 except Exception as elig_exc:
@@ -1481,6 +1651,7 @@ def _resume_unified_cli(
     cloud: bool = False,
     fallback_order: Optional[List[str]] = None,
     json_output: bool = False,
+    dry_run: bool = False,
 ) -> AnalysisResult:
     """Resume a persisted selection handoff and workflow from the SQLite store."""
     from forge.config import get_settings
@@ -1704,6 +1875,16 @@ def _resume_unified_cli(
                         repo_root=Path(path),
                         dry_run=True,
                     )
+                    if not json_output:
+                        c_sess = _run_interactive_contribution_approval(
+                            dossier=persisted_dossier,
+                            elig=elig,
+                            c_plan=c_plan,
+                            c_sess=c_sess,
+                            repo_root=Path(path),
+                            store=store,
+                            dry_run=dry_run,
+                        )
                     contribution_plan_payload = c_plan.model_dump(mode="json")
                     contribution_session_payload = c_sess.model_dump(mode="json")
             except Exception as elig_exc:
