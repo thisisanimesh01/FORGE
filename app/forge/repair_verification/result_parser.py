@@ -22,12 +22,19 @@ from forge.sandbox.models import SandboxResult
 
 
 PYTEST_SUMMARY_PATTERN = re.compile(
-    r"=+\s*(?:(?P<passed>\d+)\s+passed)?(?:,\s*)?"
-    r"(?:(?P<failed>\d+)\s+failed)?(?:,\s*)?"
-    r"(?:(?P<errors>\d+)\s+errors?)?(?:,\s*)?"
-    r"(?:(?P<skipped>\d+)\s+skipped)?(?:,\s*)?"
-    r"(?:(?P<xfailed>\d+)\s+xfailed)?(?:,\s*)?"
-    r"(?:(?P<xpassed>\d+)\s+xpassed)?.*=+",
+    r"^\s*(?:=+\s*)?(?P<body>\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)"
+    r"(?:\s*,\s*\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?))*)"
+    r"(?:\s+in\s+\d+(?:\.\d+)?s)?(?:\s*=+)?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+PYTEST_COUNT_TOKEN_PATTERN = re.compile(
+    r"(?P<count>\d+)\s+(?P<label>passed|failed|errors?|skipped|xfailed|xpassed)\b",
+    re.IGNORECASE,
+)
+
+NO_TESTS_RAN_PATTERN = re.compile(
+    r"(?:no tests ran|collected 0 items)",
     re.IGNORECASE,
 )
 
@@ -37,6 +44,11 @@ PYTEST_TEST_LINE_PATTERN = re.compile(
 )
 
 COLLECTION_ERROR_PATTERN = re.compile(
+    r"(ERROR collecting|ImportError while importing)",
+    re.IGNORECASE,
+)
+
+COLLECTION_HINT_PATTERN = re.compile(
     r"(ERROR collecting|ImportError while importing|ModuleNotFoundError|SyntaxError)",
     re.IGNORECASE,
 )
@@ -111,19 +123,37 @@ class PytestResultParser:
         collection_errs = 0
         malformed = False
 
-        # Check for collection errors
-        if COLLECTION_ERROR_PATTERN.search(combined):
+        # Check for collection errors (strictly distinguish collection failures from test failures)
+        has_explicit_collection_error = bool(COLLECTION_ERROR_PATTERN.search(combined))
+        has_collection_hint = bool(COLLECTION_HINT_PATTERN.search(combined))
+
+        # Match pytest summary line (supports both standard === ... === and pytest -q)
+        summary_matches = list(PYTEST_SUMMARY_PATTERN.finditer(stdout))
+        summary_match = summary_matches[-1] if summary_matches else None
+        if summary_match:
+            body = summary_match.group("body")
+            for tok in PYTEST_COUNT_TOKEN_PATTERN.finditer(body):
+                cnt = int(tok.group("count"))
+                label = tok.group("label").lower()
+                if label == "passed":
+                    passed_cnt = cnt
+                elif label == "failed":
+                    failed_cnt = cnt
+                elif label in {"error", "errors"}:
+                    errors_cnt = cnt
+                elif label == "skipped":
+                    skipped_cnt = cnt
+                elif label == "xfailed":
+                    xfailed_cnt = cnt
+                elif label == "xpassed":
+                    xpassed_cnt = cnt
+
+        if has_explicit_collection_error or (
+            has_collection_hint and failed_cnt == 0 and passed_cnt == 0 and xpassed_cnt == 0
+        ):
             collection_errs = 1
 
-        # Match pytest summary line
-        summary_match = PYTEST_SUMMARY_PATTERN.search(stdout)
-        if summary_match:
-            passed_cnt = int(summary_match.group("passed") or 0)
-            failed_cnt = int(summary_match.group("failed") or 0)
-            errors_cnt = int(summary_match.group("errors") or 0)
-            skipped_cnt = int(summary_match.group("skipped") or 0)
-            xfailed_cnt = int(summary_match.group("xfailed") or 0)
-            xpassed_cnt = int(summary_match.group("xpassed") or 0)
+        no_tests_ran = bool(NO_TESTS_RAN_PATTERN.search(combined)) or sandbox_res.exit_code == 5
 
         # Parse individual test items
         test_results: List[TestExecutionResult] = []
@@ -146,29 +176,36 @@ class PytestResultParser:
 
         # Consistency checks
         exit_code = sandbox_res.exit_code
+        positive_executed = passed_cnt > 0 or xpassed_cnt > 0
 
-        # Inconsistency: exit code 0 but failures detected
+        # Inconsistency: exit code 0 but failures or collection errors detected
         if exit_code == 0 and (failed_cnt > 0 or errors_cnt > 0 or collection_errs > 0):
             malformed = True
             outcome = CheckOutcome.ERROR
-        # Exit code 0 and all good
-        elif exit_code == 0 and (passed_cnt > 0 or xpassed_cnt > 0 or "passed" in stdout.lower()):
-            outcome = CheckOutcome.PASSED
-        # Collection error detected
-        elif collection_errs > 0:
+        # Collection error detected on non-zero exit
+        elif collection_errs > 0 and failed_cnt == 0:
             outcome = CheckOutcome.COLLECTION_ERROR
-            if exit_code == 0:
-                malformed = True
         # Explicit failures reported
         elif failed_cnt > 0 or errors_cnt > 0:
             outcome = CheckOutcome.FAILED
-        # Exit code non-zero with no summary or contradictory report
-        elif exit_code != 0:
+            if exit_code == 0:
+                malformed = True
+        # No tests executed (zero collected / empty / skipped-only / malformed summary)
+        elif no_tests_ran:
+            malformed = True
+            outcome = CheckOutcome.ERROR
+        elif exit_code == 0 and skipped_cnt > 0 and not positive_executed:
+            outcome = CheckOutcome.SKIPPED
+        elif exit_code == 0 and summary_match is not None and positive_executed:
+            outcome = CheckOutcome.PASSED
+        elif exit_code == 0:
+            # Exit code 0 without parsed positive test execution evidence is malformed
+            malformed = True
+            outcome = CheckOutcome.ERROR
+        else:
             if not summary_match and not test_results:
                 malformed = True
             outcome = CheckOutcome.FAILED
-        else:
-            outcome = CheckOutcome.PASSED
 
         return CheckExecutionResult(
             check_id=check.check_id,

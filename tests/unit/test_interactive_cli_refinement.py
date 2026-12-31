@@ -463,3 +463,157 @@ def test_interactive_run_then_resume_roundtrip_and_tamper_rejection(tmp_path):
     tampered = runner.invoke(app, ["inspect-path", str(repo), "--no-llm", "--resume", run_id])
     assert tampered.exit_code != 0
     assert "Cannot resume run" in tampered.output
+
+
+def test_pytest_result_parser_quiet_zero_malformed_and_skipped():
+    from forge.repair_verification.result_parser import PytestResultParser
+    from forge.repair_verification.schemas import CheckOutcome, SelectedCheck, TestScopeCategory
+    from forge.sandbox.models import ExecutionStatus as SbxStatus, SandboxResult
+
+    chk = SelectedCheck(
+        check_id="reg_chk",
+        category=TestScopeCategory.REGRESSION,
+        command=["pytest", "-q", "tests/test_calc.py"],
+        rationale="regression",
+    )
+
+    # 1. Quiet passing output
+    res_pass = PytestResultParser.parse_result(
+        chk,
+        SandboxResult(
+            request_id="r1", run_id="run1", status=SbxStatus.SUCCEEDED, exit_code=0,
+            stdout=".                                                                        [100%]\n1 passed in 0.01s\n",
+            stderr="", duration_ms=10.0,
+        ),
+    )
+    assert res_pass.outcome == CheckOutcome.PASSED
+    assert res_pass.tests_passed == 1
+    assert res_pass.tests_failed == 0
+    assert res_pass.malformed_report is False
+
+    # 2. Quiet failing output with SyntaxError in traceback is FAILED (not collection_error)
+    res_fail = PytestResultParser.parse_result(
+        chk,
+        SandboxResult(
+            request_id="r2", run_id="run1", status=SbxStatus.FAILED, exit_code=1,
+            stdout="F\nFAILED tests/test_calc.py::test_syntax\nE   SyntaxError: '(' was never closed\n1 failed in 0.02s\n",
+            stderr="", duration_ms=20.0,
+        ),
+    )
+    assert res_fail.outcome == CheckOutcome.FAILED
+    assert res_fail.tests_failed == 1
+    assert res_fail.collection_errors == 0
+
+    # 3. Zero collected tests / no tests ran must not pass
+    res_zero = PytestResultParser.parse_result(
+        chk,
+        SandboxResult(
+            request_id="r3", run_id="run1", status=SbxStatus.SUCCEEDED, exit_code=5,
+            stdout="no tests ran in 0.01s\n", stderr="", duration_ms=5.0,
+        ),
+    )
+    assert res_zero.outcome == CheckOutcome.ERROR
+    assert res_zero.malformed_report is True
+    assert res_zero.tests_passed == 0
+
+    # 4. Empty or spurious "passed" text without summary must be rejected as malformed
+    res_empty = PytestResultParser.parse_result(
+        chk,
+        SandboxResult(
+            request_id="r4", run_id="run1", status=SbxStatus.SUCCEEDED, exit_code=0,
+            stdout="log: check passed\n", stderr="", duration_ms=5.0,
+        ),
+    )
+    assert res_empty.outcome == CheckOutcome.ERROR
+    assert res_empty.malformed_report is True
+    assert res_empty.tests_passed == 0
+
+    # 5. Skipped-only output must not be treated as PASSED
+    res_skip = PytestResultParser.parse_result(
+        chk,
+        SandboxResult(
+            request_id="r5", run_id="run1", status=SbxStatus.SUCCEEDED, exit_code=0,
+            stdout="s\n1 skipped in 0.01s\n", stderr="", duration_ms=5.0,
+        ),
+    )
+    assert res_skip.outcome == CheckOutcome.SKIPPED
+    assert res_skip.tests_passed == 0
+    assert res_skip.tests_skipped == 1
+
+    # 6. Contradictory exit_code=0 with failed summary
+    res_contra = PytestResultParser.parse_result(
+        chk,
+        SandboxResult(
+            request_id="r6", run_id="run1", status=SbxStatus.SUCCEEDED, exit_code=0,
+            stdout="1 failed in 0.01s\n", stderr="", duration_ms=5.0,
+        ),
+    )
+    assert res_contra.outcome == CheckOutcome.ERROR
+    assert res_contra.malformed_report is True
+
+
+def test_model_failure_does_not_hide_verified_repair_or_contribution_unavailable():
+    result = AnalysisResult(
+        repository_identity={"target": "/tmp/calc"},
+        analysis_mode="model-backed",
+        files_discovered=2,
+        files_analyzed=2,
+        completed=False,
+        run_id="run_degraded",
+        model_invocation={"invoked": True, "success": False, "contract_valid": False, "execution": "genuine"},
+        findings=[{"finding_id": "f1"}],
+        selected_finding={"run_id": "run_degraded", "finding_id": "f1", "finding_title": "SyntaxError"},
+        p15_results={
+            "plans": [{"plan_id": "p1", "strategy": "s", "executable": True, "violations": []}],
+            "executions": [{"plan_id": "p1", "status": "REPRODUCED"}],
+            "root_cause": {"root_cause_summary": "SyntaxError"},
+            "repair_session": {"session_id": "rs1", "status": "VERIFIED_FIXED", "attempts": [1]},
+            "repair_dossier": {
+                "dossier_id": "d1",
+                "actual_verification_status": "VERIFIED_FIXED",
+                "patch_digest": "1234567890ab",
+                "approval_required": True,
+                "approval_status": "pending",
+            },
+            "contribution_eligibility": {
+                "decision": "INCONCLUSIVE",
+                "approval_required": True,
+                "reasons": ["Unable to resolve GitHub repository identity: no origin remote"],
+            },
+        },
+    )
+    breakdown = result.get_status_breakdown()
+    assert breakdown["static_analysis"] == "completed"
+    assert breakdown["model_analysis"] == "failed"
+    assert breakdown["analysis"] == "degraded"
+    assert breakdown["reproduction"] == "reproduced"
+    assert breakdown["verification"] == "VERIFIED_FIXED"
+    assert breakdown["overall"] == "VERIFIED_DEGRADED"
+
+    summary = result.to_concise_summary()
+    assert "overall=VERIFIED_DEGRADED" in summary
+    assert "static=completed, model=failed, reproduction=reproduced, repair_verification=VERIFIED_FIXED" in summary
+    assert "Contribution preparation: unavailable (no GitHub remote configured)" in summary
+
+
+def test_model_contract_validation_reports_field_details():
+    from forge.llm.model_output_contract import parse_model_analysis_output
+
+    bad = json.dumps({
+        "execution": "genuine",
+        "findings": [{
+            "title": "Issue",
+            "description": "Desc",
+            "affected_file": "N/A",
+            "start_line": 0,
+            "end_line": 0,
+            "severity": "High",
+            "confidence": 100,
+            "defect_category": "Configuration",
+        }],
+    })
+    contract, err = parse_model_analysis_output(bad)
+    assert contract is None
+    assert err is not None
+    assert "findings.0.start_line" in err
+    assert "findings.0.severity" in err

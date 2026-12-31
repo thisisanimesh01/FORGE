@@ -9,8 +9,9 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from forge.config import redact_secrets
 from forge.schemas import FindingConfidence, FindingSeverity
 
 SEVERITY_VALUES = {item.value for item in FindingSeverity}
@@ -151,6 +152,14 @@ def parse_model_analysis_output(content: str) -> Tuple[Optional[ModelAnalysisOut
         return None, "model output payload must be a JSON object"
     try:
         contract = ModelAnalysisOutputContract.model_validate(payload)
+    except ValidationError as exc:
+        parts = []
+        for err in exc.errors()[:4]:
+            loc = ".".join(str(x) for x in err.get("loc", ()))
+            msg = err.get("msg", "invalid value")
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        detail = redact_secrets("; ".join(parts))[:300]
+        return None, f"model output failed contract validation ({detail})"
     except ValueError:
         return None, "model output failed contract validation"
     return contract, None
