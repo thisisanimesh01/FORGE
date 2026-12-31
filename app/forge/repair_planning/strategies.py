@@ -150,33 +150,73 @@ class RepairStrategyGenerator:
             )
             candidates.append(strat_val)
 
-        # Local logic correction (most common minimal repair)
-        strat_logic = RepairStrategy(
-            strategy_id="strat_local_logic_01",
-            title=f"Correct local statement logic in '{target_symbol}'",
-            description=(
-                f"Adjust internal calculations, conditional branches, or bounds checks within '{target_symbol}' "
-                "to align with expected specification and eliminate the verified defect."
-            ),
-            approach=RepairApproach.LOCAL_LOGIC_CORRECTION,
-            affected_files=[target_file],
-            affected_symbols=[target_symbol],
-            supporting_evidence=ev_ids,
-            expected_benefits=[
-                "Minimally invasive fix directly addressing the isolated root cause.",
-                "Zero public API signature or interface alterations.",
-            ],
-            risks=["Potential subtle edge-case behavior change in dependent callers."],
-            complexity=StrategyComplexity.LOW,
-            invasiveness=StrategyInvasiveness.MINIMAL,
-            reversibility=StrategyReversibility.HIGH,
-            test_requirements=[
-                f"Targeted unit test reproducing and asserting the corrected behavior in '{target_symbol}'.",
-                "Existing regression suite to verify no breakage in dependent components.",
-            ],
-            rejection_reasons=[],
-            score=0.88 if candidates else 0.92,
+        # Local logic or syntax correction (most common minimal repair)
+        syntax_signals = " ".join(
+            [
+                error_message or "",
+                getattr(diagnosis, "defect_description", "") or "",
+                getattr(diagnosis, "root_cause_hypothesis", "") or "",
+                getattr(primary_node, "description", "") or "",
+                " ".join(getattr(e, "summary", "") or "" for e in (evidence_list or [])),
+            ]
+        ).lower()
+        is_syntax_defect = any(
+            tok in syntax_signals for tok in ("syntaxerror", "syntax error", "syntax_error", "syntax defect")
         )
+        if is_syntax_defect:
+            strat_logic = RepairStrategy(
+                strategy_id="strat_local_logic_01",
+                title=f"Fix syntax error in '{target_file}'",
+                description=(
+                    f"Correct the Python syntax defect in '{target_file}' (symbol '{target_symbol}') "
+                    "so the module parses and compiles cleanly without altering intended runtime behavior."
+                ),
+                approach=RepairApproach.LOCAL_LOGIC_CORRECTION,
+                affected_files=[target_file],
+                affected_symbols=[target_symbol],
+                supporting_evidence=ev_ids,
+                expected_benefits=[
+                    "Restores valid Python syntax with minimal, localized source edit.",
+                    "Zero public API signature or unintended behavioral alterations.",
+                ],
+                risks=["Minimal risk limited to the malformed syntax construct."],
+                complexity=StrategyComplexity.LOW,
+                invasiveness=StrategyInvasiveness.MINIMAL,
+                reversibility=StrategyReversibility.HIGH,
+                test_requirements=[
+                    f"Targeted unit test verifying '{target_file}' compiles and executes cleanly.",
+                    "Existing regression suite to verify no breakage in dependent components.",
+                ],
+                rejection_reasons=[],
+                score=0.92,
+            )
+        else:
+            strat_logic = RepairStrategy(
+                strategy_id="strat_local_logic_01",
+                title=f"Correct local statement logic in '{target_symbol}'",
+                description=(
+                    f"Adjust internal calculations, conditional branches, or bounds checks within '{target_symbol}' "
+                    "to align with expected specification and eliminate the verified defect."
+                ),
+                approach=RepairApproach.LOCAL_LOGIC_CORRECTION,
+                affected_files=[target_file],
+                affected_symbols=[target_symbol],
+                supporting_evidence=ev_ids,
+                expected_benefits=[
+                    "Minimally invasive fix directly addressing the isolated root cause.",
+                    "Zero public API signature or interface alterations.",
+                ],
+                risks=["Potential subtle edge-case behavior change in dependent callers."],
+                complexity=StrategyComplexity.LOW,
+                invasiveness=StrategyInvasiveness.MINIMAL,
+                reversibility=StrategyReversibility.HIGH,
+                test_requirements=[
+                    f"Targeted unit test reproducing and asserting the corrected behavior in '{target_symbol}'.",
+                    "Existing regression suite to verify no breakage in dependent components.",
+                ],
+                rejection_reasons=[],
+                score=0.88 if candidates else 0.92,
+            )
         candidates.append(strat_logic)
 
         # Error handling fallback strategy
