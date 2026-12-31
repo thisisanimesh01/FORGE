@@ -195,6 +195,7 @@ def _run_interactive_contribution_approval(
     store: Any,
     dry_run: bool = False,
     input_stream: Optional[Any] = None,
+    ui: Optional[Any] = None,
 ) -> Any:
     """Display verified repair & contribution plan details and prompt for explicit approval.
 
@@ -206,71 +207,25 @@ def _run_interactive_contribution_approval(
 
     from forge.publication.contribution_orchestrator import ContributionOrchestrator
     from forge.publication.contribution_plan import ContributionAuthorization
+    from forge.ui import ForgeTerminalUI
 
     stream = input_stream if input_stream is not None else sys.stdin
+    active_ui = ui if ui is not None else ForgeTerminalUI()
 
-    typer.echo("")
-    typer.echo("=== Contribution Review ===")
-    patch = getattr(dossier, "candidate_patch", None)
-    affected = getattr(patch, "affected_files", []) if patch is not None else []
-    diff_text = (getattr(patch, "unified_diff", "") or "").strip() if patch is not None else ""
-    typer.echo(f"Source changes ({', '.join(affected) or 'unknown'}):")
-    if diff_text:
-        diff_lines = diff_text.splitlines()
-        for ln in diff_lines[:30]:
-            typer.echo(f"  {ln}")
-        if len(diff_lines) > 30:
-            typer.echo(f"  ... ({len(diff_lines) - 30} more lines)")
+    active_ui.render_contribution_review(
+        dossier=dossier,
+        c_plan=c_plan,
+        dry_run=dry_run,
+    )
 
-    ba = getattr(dossier, "before_and_after_results", None)
-    if ba is not None:
-        base = getattr(ba, "baseline_failure_evidence", None)
-        patched = getattr(ba, "patched_passing_evidence", None)
-        reg_class = getattr(ba, "regression_classification", None)
-        typer.echo("Regression test results:")
-        if base is not None:
-            typer.echo(
-                f"  Baseline: {base.outcome} (passed={base.tests_passed}, "
-                f"failed={base.tests_failed}, errored={base.tests_errored})"
-            )
-        if patched is not None:
-            typer.echo(
-                f"  Patched:  {patched.outcome} (passed={patched.tests_passed}, "
-                f"failed={patched.tests_failed}, errored={patched.tests_errored})"
-            )
-        if reg_class:
-            typer.echo(f"  Regression check: {reg_class}")
+    if dry_run:
+        return c_sess
 
-    upstream_full = getattr(c_plan, "upstream_full_name", "unknown")
-    target_branch = getattr(c_plan, "target_branch", "main")
-    pr_title = getattr(c_plan, "proposed_pr_title", "N/A")
     plan_digest = getattr(c_plan, "plan_digest", "") or ""
+    upstream_full = getattr(c_plan, "upstream_full_name", "unknown")
     expected_ops = getattr(c_plan, "expected_operations", None) or []
     dco_req = bool(getattr(c_plan, "dco_required", False))
     cla_req = bool(getattr(c_plan, "cla_required", False))
-    issue_first_req = bool(getattr(c_plan, "issue_first_required", False))
-    policy_conds = getattr(c_plan, "policy_conditions", None) or []
-
-    typer.echo(f"Target repository & branch: {upstream_full} ({target_branch})")
-    typer.echo(f"Proposed PR title: {pr_title}")
-    if plan_digest:
-        typer.echo(f"Plan digest: {plan_digest}")
-    if expected_ops:
-        typer.echo(f"Required permissions/operations: {', '.join(expected_ops)}")
-    conds: List[str] = []
-    if dco_req:
-        conds.append("DCO sign-off required")
-    if cla_req:
-        conds.append("CLA required")
-    if issue_first_req:
-        conds.append("Linked issue required")
-    conds.extend(str(c) for c in policy_conds)
-    if conds:
-        typer.echo(f"Contribution conditions: {', '.join(conds)}")
-
-    if dry_run:
-        typer.echo("Dry-run mode: external publication skipped (session remains PREPARED).")
-        return c_sess
 
     def _ask(prompt_text: str) -> bool:
         typer.echo(prompt_text, nl=False)
@@ -283,21 +238,21 @@ def _run_interactive_contribution_approval(
         return line.strip().lower() in {"y", "yes"}
 
     if not _ask(f"Approve and publish contribution plan {plan_digest[:12]}? [y/N]: "):
-        typer.echo("Contribution publication cancelled (kept in dry-run PREPARED stage).")
+        active_ui.print_plain("Contribution publication cancelled (kept in dry-run PREPARED stage).")
         return c_sess
 
     dco_ok = True
     if dco_req:
         dco_ok = _ask("DCO sign-off is required. Certify DCO compliance? [y/N]: ")
         if not dco_ok:
-            typer.echo("Contribution publication cancelled (DCO certification declined).")
+            active_ui.print_plain("Contribution publication cancelled (DCO certification declined).")
             return c_sess
 
     cla_ok = True
     if cla_req:
         cla_ok = _ask("CLA is required. Certify CLA compliance? [y/N]: ")
         if not cla_ok:
-            typer.echo("Contribution publication cancelled (CLA certification declined).")
+            active_ui.print_plain("Contribution publication cancelled (CLA certification declined).")
             return c_sess
 
     auth = ContributionAuthorization(
@@ -321,11 +276,7 @@ def _run_interactive_contribution_approval(
         dry_run=False,
         existing_session=c_sess,
     )
-    typer.echo(f"Publication status: {updated_sess.stage.value}")
-    if updated_sess.pr_url:
-        typer.echo(f"PR URL: {updated_sess.pr_url} (never auto-merged)")
-    for err in updated_sess.errors:
-        typer.echo(f"Publication note: {err}")
+    active_ui.render_publication_result(updated_sess)
     return updated_sess
 
 
@@ -356,6 +307,7 @@ class AnalysisResult:
     selected_finding: Optional[Dict[str, Any]] = None
     selection_index: Optional[int] = None
     p15_results: Optional[Dict[str, Any]] = None
+    stage_durations: Dict[str, float] = field(default_factory=dict)
 
     def get_status_breakdown(self) -> Dict[str, str]:
         """Return independent stage statuses and overall outcome without masking later stages."""
@@ -703,9 +655,14 @@ def inspect_path(
         typer.echo(result.to_markdown())
         typer.echo("")
     else:
-        typer.echo("")
-        typer.echo(result.to_concise_summary())
-        typer.echo("")
+        from forge.ui import ForgeTerminalUI
+
+        ui = ForgeTerminalUI(json_output=False)
+        ui.render_summary(
+            result.to_concise_summary(),
+            overall_status=result.get_status_breakdown()["overall"],
+            stage_durations=result.stage_durations or None,
+        )
     if not result.completed:
         raise typer.Exit(code=1)
 
@@ -810,7 +767,7 @@ def _invoke_model_for_repo(
     if repo_root is None:
         repo_root = Path(target).resolve()
 
-    context = build_context_prompt(repo_map, max_char_budget=8000)
+    context = build_context_prompt(repo_map, max_char_budget=6000)
     request = LLMRequest(
         messages=[
             ChatMessage(
@@ -835,7 +792,7 @@ def _invoke_model_for_repo(
         ],
         tools=[],
         temperature=0.0,
-        max_tokens=2048,
+        max_tokens=1024,
         response_format=(
             {"type": "json_schema", "json_schema": {"name": "forge_model_analysis"}}
             if is_mock else {"type": "json_object"}
@@ -1073,7 +1030,12 @@ def _run_unified_cli(
     except Exception:
         pass
 
-    _emit_progress("[1/5] Acquiring and indexing repository...", json_output=json_output)
+    from forge.ui import ForgeTerminalUI, sanitize_terminal_text
+
+    ui = ForgeTerminalUI(json_output=json_output)
+    stage_durations: Dict[str, float] = {}
+    t_stage = time.monotonic()
+    ui.emit_stage(1, 5, "Acquiring and indexing repository...")
     try:
         acquired = acquire_repository(path, allow_local=True)
     except (SecurityError, AcquisitionError) as e:
@@ -1121,10 +1083,24 @@ def _run_unified_cli(
         )
 
         analysis_mode = "model-backed" if (use_model and resolved_provider is not None) else "static-only"
-        _emit_progress(
-            f"[2/5] Running bounded defect discovery ({analysis_mode})...",
-            json_output=json_output,
+        stage_durations["acquire"] = round(time.monotonic() - t_stage, 2)
+        provider_label = (
+            f"{active_provider_name}:{_provider_model_label(resolved_provider) or 'default'}"
+            if (use_model and resolved_provider is not None and active_provider_name)
+            else None
         )
+        docker_status = "available" if shutil.which("docker") else "not found"
+        ui.render_header(
+            version=__version__,
+            target=path,
+            branch=acquired.target_branch,
+            commit=acquired.resolved_commit_sha,
+            mode=analysis_mode,
+            provider_label=provider_label,
+            docker_status=docker_status,
+        )
+        t_stage = time.monotonic()
+        ui.emit_stage(2, 5, f"Running bounded defect discovery ({analysis_mode})...")
 
         # ---------------------------------------------------------
         # Bounded defect discovery
@@ -1311,7 +1287,9 @@ def _run_unified_cli(
                         }
                     )
 
-        _emit_progress("[3/5] Validating and prioritizing findings...", json_output=json_output)
+        stage_durations["discover"] = round(time.monotonic() - t_stage, 2)
+        t_stage = time.monotonic()
+        ui.emit_stage(3, 5, "Validating and prioritizing findings...")
         # 3. Evidence validation of each candidate.
         validated: List[CandidateFinding] = []
         for candidate in candidates:
@@ -1357,8 +1335,18 @@ def _run_unified_cli(
         selection_index: Optional[int] = None
         selected_finding: Optional[Dict[str, Any]] = None
         store: Optional[Any] = None
+        stage_durations["prioritize"] = round(time.monotonic() - t_stage, 2)
         if not json_output:
-            selection_index = select_finding_interactively(display_entries, input_stream=sys.stdin)
+            import inspect as _inspect
+
+            if "ui" in _inspect.signature(select_finding_interactively).parameters:
+                selection_index = select_finding_interactively(
+                    display_entries, input_stream=sys.stdin, ui=ui
+                )
+            else:
+                selection_index = select_finding_interactively(
+                    display_entries, input_stream=sys.stdin
+                )
         if selection_index is not None and selection_index < len(ordered):
             chosen = ordered[selection_index]
             try:
@@ -1385,10 +1373,8 @@ def _run_unified_cli(
         # root-cause analysis after a valid selection handoff.
         p15_results: Optional[Dict[str, Any]] = None
         if selected_finding is not None and store is not None and acquired is not None:
-            _emit_progress(
-                "[4/5] Running reproduction, root-cause, and repair verification...",
-                json_output=json_output,
-            )
+            t_stage = time.monotonic()
+            ui.emit_stage(4, 5, "Running reproduction, root-cause, and repair verification...")
             try:
                 from forge.workflow.p15_reproduction import P15ReproductionService
 
@@ -1444,10 +1430,9 @@ def _run_unified_cli(
                                 repair_session.final_dossier.actual_verification_status == "VERIFIED_FIXED"
                                 and not static_only
                             ):
-                                _emit_progress(
-                                    "[5/5] Checking contribution preparation and authorization...",
-                                    json_output=json_output,
-                                )
+                                t_contrib = time.monotonic()
+                                stage_durations["repair_verify"] = round(t_contrib - t_stage, 2)
+                                ui.emit_stage(5, 5, "Checking contribution preparation and authorization...")
                                 try:
                                     from forge.publication.eligibility import ContributionEligibilityService
 
@@ -1486,7 +1471,9 @@ def _run_unified_cli(
                                                 repo_root=Path(path),
                                                 store=store,
                                                 dry_run=dry_run,
+                                                ui=ui,
                                             )
+                                        stage_durations["contribution"] = round(time.monotonic() - t_contrib, 2)
                                         contribution_plan_payload = c_plan.model_dump(mode="json")
                                         contribution_session_payload = c_sess.model_dump(mode="json")
                                 except Exception as elig_exc:
@@ -1570,6 +1557,7 @@ def _run_unified_cli(
             selected_finding=selected_finding,
             selection_index=selection_index,
             p15_results=p15_results,
+            stage_durations=stage_durations,
         )
 
         if no_llm:
@@ -1670,6 +1658,7 @@ def _resume_unified_cli(
 
     start_time = time.time()
     warnings: List[AnalysisWarning] = []
+    stage_durations: Dict[str, float] = {}
     validation = validate_target(path, allow_local=True)
     if not validation.is_valid or validation.target_type != "local_directory":
         typer.secho(
@@ -1941,6 +1930,7 @@ def _resume_unified_cli(
                 "classification": handoff.finding_classification,
             },
             p15_results=p15_results,
+            stage_durations=stage_durations,
         )
     finally:
         cleanup_repository(acquired)

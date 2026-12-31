@@ -816,10 +816,13 @@ class P15RepairService:
             '"execution": "genuine"}\n'
             "Keep the change minimal and strictly within the target file."
         )
+        from forge.llm.fake import FakeLLMProvider
+
         llm_req = LLMRequest(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.2 if is_retry else 0.0,
             max_tokens=1500,
+            response_format=None if isinstance(provider, FakeLLMProvider) else {"type": "json_object"},
         )
         if effective_timeout is not None:
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)

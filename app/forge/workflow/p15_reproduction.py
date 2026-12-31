@@ -324,6 +324,9 @@ class P15PlanBuilder:
         if not abs_path.is_file():
             raise SelectionHandoffError(f"affected file does not exist: {file_path}")
         commit_sha = handoff.repository_revision or "unknown"
+        if abs_path.suffix != ".py":
+            # Non-Python files cannot be compiled with py_compile or matched to Python module imports.
+            return []
         if not _python_syntax_ok(abs_path):
             expected_behavior = f"Module {file_path} must compile without SyntaxError"
             command_args = ["python", "-m", "py_compile", file_path]

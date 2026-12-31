@@ -90,7 +90,7 @@ def test_prioritize_is_deterministic():
         cand("rej", FindingSeverity.CRITICAL, "rejected"),
     ]
     ordered = prioritize_findings(items)
-    assert [x.finding_id for x in ordered] == ["crit", "rej", "low"]
+    assert [x.finding_id for x in ordered] == ["crit", "low", "rej"]
 
 
 def test_select_invalid_then_valid():

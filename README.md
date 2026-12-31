@@ -271,6 +271,7 @@ The development roadmap of FORGE is **100% complete**:
 - **Phase 17 (v0.2.0)**:
   - **P17-M1**: Real-World End-to-End Acceptance & Open-Source Repair Evaluation (`forge.benchmarks.p17_real_world_eval`, validated historical oracles, batched verification, Track A/B separation, model-backed lifecycle CLI, complete)
   - **P17-M2**: Performance Optimization, Security Hardening & Production Reliability (monotonic session deadlines across restarts, Docker health & verification batching, hardened `baseline_cache`, lifecycle test safety validation, causal oracle checks, complete)
+  - **Final Terminal UX & Single-Command Acceptance**: Centralized Rich/Typer terminal presentation (`forge.ui`), sanitized untrusted repository/model output, `NO_COLOR`/narrow-terminal/plain-text support, clean `--json` stdout, and verified single-command `forge <repository-folder>` interactive repair and digest-bound PR publication (complete; awaits final release review)
 
 ---
 
