@@ -166,6 +166,7 @@ def dedupe_candidates(candidates: List[CandidateFinding]) -> List[CandidateFindi
 def select_finding_interactively(
     entries: List[Dict[str, Any]],
     input_stream: Any = sys.stdin,
+    ui: Optional[Any] = None,
 ) -> Optional[int]:
     """Prompt for a numbered selection.
 
@@ -177,14 +178,19 @@ def select_finding_interactively(
     if not entries:
         return None
 
+    from forge.ui import sanitize_terminal_text
+
     def _display_entries() -> None:
+        if ui is not None:
+            ui.render_findings_list(entries)
+            return
         print(f"Prioritized findings ({len(entries)}):")
         for idx, entry in enumerate(entries, start=1):
-            severity = entry.get("severity") or "unknown"
-            confidence = entry.get("confidence") or "unknown"
-            title = entry.get("title") or "Untitled finding"
-            classification = entry.get("evidence_classification") or "unknown"
-            location = entry.get("source_location")
+            severity = sanitize_terminal_text(entry.get("severity") or "unknown", single_line=True)
+            confidence = sanitize_terminal_text(entry.get("confidence") or "unknown", single_line=True)
+            title = sanitize_terminal_text(entry.get("title") or "Untitled finding", single_line=True)
+            classification = sanitize_terminal_text(entry.get("evidence_classification") or "unknown", single_line=True)
+            location = sanitize_terminal_text(entry.get("source_location") or "", single_line=True)
             loc_part = f" ({location})" if location else ""
             print(
                 f"  {idx}. [{severity} | confidence: {confidence}] "
