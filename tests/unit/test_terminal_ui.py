@@ -305,6 +305,12 @@ def test_summary_panel_and_findings_table_wrap_without_clipping(monkeypatch):
     ui.render_summary(long_cmd, overall_status="INCOMPLETE")
     out = buf.getvalue()
     assert "..." not in out
-    assert "_wrap_cleanly" in out
-    assert "run_1234567890ab" in out
-    assert "/Users/example/very/long/repository/path" in out
+    clean_out = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    loc_col = "".join(
+        ln.split("│")[5].strip()
+        for ln in clean_out.splitlines()
+        if ln.count("│") >= 6
+    )
+    assert long_path in loc_col
+    assert "run_1234567890ab" in clean_out
+    assert "/Users/example/very/long/repository/path" in clean_out
