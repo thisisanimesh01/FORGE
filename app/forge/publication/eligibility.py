@@ -478,7 +478,12 @@ class ContributionEligibilityService:
         )
         self.store.attach_evidence(ev)
 
-    def load_eligibility(self, run_id: str) -> Optional[ContributionEligibilityArtifact]:
+    def load_eligibility(
+        self,
+        run_id: str,
+        *,
+        eligibility_id: Optional[str] = None,
+    ) -> Optional[ContributionEligibilityArtifact]:
         if self.store is None:
             return None
         records = [
@@ -488,7 +493,12 @@ class ContributionEligibilityService:
         ]
         if not records:
             return None
-        record = records[-1]
+        candidates = records if eligibility_id is None else [
+            ev for ev in records if ev.details.get("eligibility_id") == eligibility_id
+        ]
+        if not candidates:
+            return None
+        record = candidates[-1]
         expected_digest = record.details.get("artifact_digest")
         if not expected_digest:
             raise ValueError("Persisted contribution eligibility is missing mandatory artifact_digest.")
@@ -498,8 +508,72 @@ class ContributionEligibilityService:
         artifact = ContributionEligibilityArtifact.model_validate_json(record.content)
         if artifact.run_id != run_id or artifact.finding_id != record.finding_id:
             raise ValueError("Persisted contribution eligibility run/finding binding mismatch.")
+        if eligibility_id is not None and artifact.eligibility_id != eligibility_id:
+            raise ValueError("Persisted contribution eligibility ID mismatch.")
         if record.details.get("patch_digest") != artifact.patch_digest or not artifact.dossier_id:
             raise ValueError("Persisted contribution eligibility repair artifact binding mismatch.")
         if not artifact.approval_required:
             raise ValueError("Persisted contribution eligibility violated mandatory approval_required invariant.")
         return artifact
+
+
+def eligibility_evidence_matches(
+    persisted: ContributionEligibilityArtifact,
+    fresh: ContributionEligibilityArtifact,
+) -> bool:
+    """Return True when two eligibility artifacts reflect identical underlying evidence."""
+    persisted_pol = persisted.policy_report
+    fresh_pol = fresh.policy_report
+    persisted_dup = persisted.duplicate_report
+    fresh_dup = fresh.duplicate_report
+    persisted_repo = persisted.repo_identity
+    fresh_repo = fresh.repo_identity
+    return (
+        persisted.run_id == fresh.run_id
+        and persisted.finding_id == fresh.finding_id
+        and persisted.decision == fresh.decision
+        and persisted.account_login == fresh.account_login
+        and persisted.repository_full_name == fresh.repository_full_name
+        and persisted.target_revision == fresh.target_revision
+        and persisted.patch_digest == fresh.patch_digest
+        and persisted.regression_test_digest == fresh.regression_test_digest
+        and persisted.dossier_id == fresh.dossier_id
+        and persisted.approval_required == fresh.approval_required
+        and persisted.private_disclosure_channel == fresh.private_disclosure_channel
+        and (
+            (persisted_pol.decision if persisted_pol else None)
+            == (fresh_pol.decision if fresh_pol else None)
+        )
+        and (
+            (persisted_pol.dco_required if persisted_pol else None)
+            == (fresh_pol.dco_required if fresh_pol else None)
+        )
+        and (
+            (persisted_pol.cla_required if persisted_pol else None)
+            == (fresh_pol.cla_required if fresh_pol else None)
+        )
+        and (
+            (persisted_pol.issue_first_required if persisted_pol else None)
+            == (fresh_pol.issue_first_required if fresh_pol else None)
+        )
+        and (
+            (persisted_pol.rules if persisted_pol else [])
+            == (fresh_pol.rules if fresh_pol else [])
+        )
+        and (
+            (persisted_dup.overall_classification if persisted_dup else None)
+            == (fresh_dup.overall_classification if fresh_dup else None)
+        )
+        and (
+            (persisted_repo.upstream_full_name if persisted_repo else None)
+            == (fresh_repo.upstream_full_name if fresh_repo else None)
+        )
+        and (
+            (persisted_repo.default_branch if persisted_repo else None)
+            == (fresh_repo.default_branch if fresh_repo else None)
+        )
+        and (
+            (persisted_repo.visibility if persisted_repo else None)
+            == (fresh_repo.visibility if fresh_repo else None)
+        )
+    )

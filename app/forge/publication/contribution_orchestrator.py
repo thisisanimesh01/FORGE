@@ -187,6 +187,32 @@ class ContributionOrchestrator:
             session = existing_session.model_copy(deep=True)
             if session.stage == ContributionStage.HANDOFF_READY:
                 return session
+            if session.plan.plan_digest != plan.plan_digest:
+                if (
+                    session.pushed_remote_sha is not None
+                    or session.pr_number is not None
+                    or session.issue_number is not None
+                    or "pushed_sha" in session.receipts
+                    or "pr_number" in session.receipts
+                ):
+                    session.stage = ContributionStage.BLOCKED
+                    session.errors.append(
+                        "Cannot switch contribution plan after external publication state was created."
+                    )
+                    self.persist_session(session)
+                    return session
+                # Pre-publication plan change: invalidate prior authorization and bind new plan.
+                session.plan = plan
+                session.branch_name = plan.branch_name
+                session.authorization_id = None
+                session.stage = ContributionStage.PREPARED
+                session.errors = []
+                session.receipts.pop("patch_verified", None)
+                session.receipts.pop("staged_files", None)
+                session.receipts.pop("commit_sha", None)
+                session.commit_sha = None
+                session.tree_digest = None
+                self.persist_session(session)
         else:
             session = ContributionSession(
                 session_id=f"csess_{uuid.uuid4().hex[:12]}",
@@ -266,8 +292,9 @@ class ContributionOrchestrator:
         session.authorization_id = (
             authorization.approval_id if authorization else scoped_policy.policy_id  # type: ignore[union-attr]
         )
-        if session.stage == ContributionStage.PREPARED:
+        if session.stage in {ContributionStage.PREPARED, ContributionStage.BLOCKED}:
             session.stage = ContributionStage.AUTHORIZED
+            session.errors = []
             self.persist_session(session)
 
         gh = self.inspector or GitHubAuthInspector()

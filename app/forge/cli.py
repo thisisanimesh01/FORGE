@@ -2682,6 +2682,28 @@ def db_init() -> None:
     typer.echo("Database initialized successfully.")
 
 
+@db_app.command(name="migrate-state")
+def db_migrate_state(
+    source: str = typer.Argument(..., help="Path to existing legacy forge.sqlite3 database"),
+    destination: Optional[str] = typer.Option(
+        None,
+        "--destination",
+        help="Target database path (defaults to configured FORGE state db_path)",
+    ),
+) -> None:
+    """Safely copy an existing FORGE SQLite database into the CWD-independent state directory."""
+    from forge.config import migrate_legacy_database
+
+    try:
+        dst_arg = Path(destination) if destination is not None else Path(get_settings().db_path)
+        copied_to = migrate_legacy_database(Path(source), dst_arg)
+        typer.echo(f"Migrated database safely (source retained): {source} -> {copied_to}")
+    except Exception as exc:
+        message = redact_secrets(str(exc)) or type(exc).__name__
+        typer.secho(f"Database migration failed: {message}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from None
+
+
 # --- Runs commands ---
 
 @app.command(name="runs")
@@ -6749,7 +6771,7 @@ def contribution_preflight(
     """Run read-only GitHub auth, policy, duplicate, and eligibility preflight."""
     import json as _json
 
-    from forge.publication.eligibility import ContributionEligibilityService
+    from forge.publication.eligibility import ContributionEligibilityService, eligibility_evidence_matches
     from forge.publication.github_preflight import (
         GitHubAuthInspector,
         analyze_contribution_policy,
@@ -6767,12 +6789,16 @@ def contribution_preflight(
             persisted_elig = elig_svc.load_eligibility(run_id)
             dossier = P15RepairService(store=store, workspace_root=repo_root).load_repair_dossier(run_id)
             if dossier is not None:
-                artifact = elig_svc.evaluate(
+                fresh_elig = elig_svc.evaluate(
                     dossier=dossier,
                     repo_root=repo_root,
                     local_only=local_only,
                 )
-                elig_svc.persist_eligibility(artifact)
+                if persisted_elig is not None and eligibility_evidence_matches(persisted_elig, fresh_elig):
+                    artifact = persisted_elig
+                else:
+                    elig_svc.persist_eligibility(fresh_elig)
+                    artifact = fresh_elig
                 out = artifact.model_dump(mode="json")
             elif persisted_elig is not None:
                 out = persisted_elig.model_dump(mode="json")
@@ -6824,13 +6850,13 @@ def contribution_publish(
     import json as _json
     import uuid
 
-    from forge.publication.contribution_orchestrator import ContributionOrchestrator
+    from forge.publication.contribution_orchestrator import ContributionOrchestrator, ContributionStage
     from forge.publication.contribution_plan import (
         ContributionAuthorization,
         ScopedContributionPolicy,
         build_contribution_plan,
     )
-    from forge.publication.eligibility import ContributionEligibilityService
+    from forge.publication.eligibility import ContributionEligibilityService, eligibility_evidence_matches
     from forge.storage.store import ForgeStore
     from forge.workflow.p15_repair import P15RepairService
 
@@ -6841,16 +6867,41 @@ def contribution_publish(
         if dossier is None:
             raise ValueError(f"No repair dossier found for run {run_id}.")
         elig_svc = ContributionEligibilityService(store=store)
-        elig = elig_svc.evaluate(dossier=dossier, repo_root=repo_root)
-        elig_svc.persist_eligibility(elig)
+        fresh_elig = elig_svc.evaluate(dossier=dossier, repo_root=repo_root)
 
         orch = ContributionOrchestrator(store=store)
         existing_sess = orch.load_session(run_id)
-        plan = existing_sess.plan if existing_sess is not None else build_contribution_plan(
-            eligibility=elig,
-            dossier=dossier,
-            draft_pr=draft,
-        )
+
+        if existing_sess is not None:
+            persisted_elig = elig_svc.load_eligibility(
+                run_id, eligibility_id=existing_sess.plan.eligibility_id
+            )
+            if persisted_elig is not None and eligibility_evidence_matches(persisted_elig, fresh_elig):
+                elig = persisted_elig
+                plan = existing_sess.plan
+            else:
+                elig_svc.persist_eligibility(fresh_elig)
+                elig = fresh_elig
+                plan = build_contribution_plan(
+                    eligibility=elig,
+                    dossier=dossier,
+                    draft_pr=draft,
+                )
+                # Invalidate any stale authorization on the pre-publication session
+                if existing_sess.authorization_id is not None:
+                    existing_sess.authorization_id = None
+        else:
+            persisted_elig = elig_svc.load_eligibility(run_id)
+            if persisted_elig is not None and eligibility_evidence_matches(persisted_elig, fresh_elig):
+                elig = persisted_elig
+            else:
+                elig_svc.persist_eligibility(fresh_elig)
+                elig = fresh_elig
+            plan = build_contribution_plan(
+                eligibility=elig,
+                dossier=dossier,
+                draft_pr=draft,
+            )
 
         auth_obj: Optional[ContributionAuthorization] = None
         policy_obj: Optional[ScopedContributionPolicy] = None
@@ -6893,6 +6944,16 @@ def contribution_publish(
                 typer.echo(f"- commit: {session.commit_sha}")
             if session.pr_url:
                 typer.echo(f"- PR: {session.pr_url}")
+            for err in session.errors:
+                typer.echo(f"- error: {err}")
+        if session.stage in {
+            ContributionStage.BLOCKED,
+            ContributionStage.NEEDS_REVIEW,
+            ContributionStage.UNKNOWN_REMOTE_STATE,
+        } or (publish and session.stage != ContributionStage.HANDOFF_READY):
+            raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as exc:
         message = redact_secrets(str(exc)) or type(exc).__name__
         typer.secho(f"Contribution publish failed: {message}", fg=typer.colors.RED, err=True)
