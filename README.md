@@ -1,14 +1,14 @@
 # FORGE: Autonomous Software Engineering Agent
 
 [![CI](https://github.com/thisisanimesh01/FORGE/actions/workflows/ci.yml/badge.svg)](https://github.com/thisisanimesh01/FORGE/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.1.0b1-orange.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.2.0b1-orange.svg)](pyproject.toml)
 [![Python Version](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-fail--closed-red.svg)](docs/SECURITY_THREAT_MODEL.md)
 
 FORGE (**F**ind bugs, **O**bserve and understand code, **R**epair defects, **G**enerate and verify tests, **E**ngineer pull requests) is a local-first, human-supervised software engineering intelligence platform. FORGE coordinates end-to-end defect investigation, causal root-cause analysis, digest-bound repair planning, and container-isolated regression verification under strict human governance.
 
-> **Current Release Status:** `0.1.0b1` (Supervised Beta) · **Verified Offline Suite:** `2,182 passed, 8 skipped, 0 failed` (Python 3.13.6) · **Supply Chain:** `0` known CVEs (`pip-audit`) · **Local Ollama Integration:** `3/3` live tests passing (`qwen2.5:3b`) · **Docker Runtime Validation:** `3/3` `FORGE_DOCKER_TESTS=1` tests passing + `11/11` real Docker-backed repair benchmark passing (`forge-runner:py311`)
+> **Current Release Status:** `0.2.0b1` (`v0.2.0-beta.1`, Supervised Beta) · **Offline Suite:** `2,386 passed, 15 skipped, 0 failed` (Python 3.13.6) · **Docker Acceptance:** `6/6` `FORGE_DOCKER_TESTS=1` passing (`forge-runner:py311`) · **Single-Command Live Acceptance:** Verified on owned acceptance repositories (never third-party PRs, never auto-merged)
 
 ### Verified Benchmark Highlights (Apple M1, 8 GB RAM)
 - **Repository Intelligence (`perf_ollama_qwen2.5_3b.json`, all 10 profiles):** On 250-module Python repos (`large`), cold incremental index `2,321.79 ms`, warm `1,026.29 ms`, 1-file delta `964.57 ms`, cached context retrieval `31.01 ms` (`3.85 ms` on `small`).
@@ -86,13 +86,29 @@ flowchart TD
 - Docker Engine (for sandboxed test verification)
 - Local [Ollama](https://ollama.ai) daemon
 
-### 2. Setup
+### 2. Setup (Works From Any Directory)
 ```bash
 git clone https://github.com/thisisanimesh01/FORGE.git
 cd forge
+
+# Option A: Global CLI installation via pipx or user site-packages
+pipx install .
+# or: python3 -m pip install --user .
+
+# Option B: Editable developer install in a virtual environment
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
+```
+FORGE stores state in `~/.forge/forge.sqlite3` and loads `~/.forge/.env` by default, so `forge <repository-folder>` runs from any directory without overwriting existing databases or user configuration.
+
+For sandboxed test verification and GitHub contribution workflows:
+```bash
+# Docker runner image with pytest pre-installed (python:3.11-slim lacks pytest)
+export FORGE_DOCKER_IMAGE=forge-runner:py311
+
+# GitHub CLI authentication (explicit per-plan digest approval is still required)
+gh auth login
 ```
 
 ### 3. Start Local Inference (Apple M1 8 GB Tiered Recommendations)
@@ -140,11 +156,18 @@ Python requirements, dependencies, and detected test tools with the
 interpreter running FORGE. The check reads metadata without running setup
 or test commands.
 
-### Unified Repository Analysis and Interactive Selection (Phase 14)
-The exact command `forge <path>` runs the full evidence-driven workflow: repository acquisition, repository intelligence, bounded defect discovery, evidence validation, prioritization, numbered finding display, operator selection, and persistence of the selected finding. The workflow stops before any repair execution.
+### Single-Command Workflow (`forge <repository-folder>`)
+Running `forge <repository-folder>` executes the full supervised single-command lifecycle:
+1. Repository acquisition, indexing, and environment summary (respects `NO_COLOR`, narrow terminals, and `--json`).
+2. Bounded defect discovery (deterministic static checks + optional model-backed analysis with contract validation).
+3. Prioritized findings display (confirmed defects ranked ahead of speculative findings) and numbered selection (`q`/Enter to cancel, `r` to restart).
+4. Isolated Docker reproduction (`forge-runner:py311`), causal root-cause analysis, targeted repair, and before/after regression verification.
+5. In-session contribution policy review, syntax-highlighted patch preview, explicit SHA-256 digest-bound operator approval, and PR creation (PRs are **never** auto-merged; duplicate fixes are blocked with `BLOCKED_DUPLICATE`).
 
 ```bash
 forge ~/Desktop/repository
+forge ~/Desktop/repository --dry-run          # Verify without external PR writes
+forge ~/Desktop/repository --resume <run_id>  # Recover persisted selection/session
 ```
 
 Available flags on `forge inspect-path <path>` (and `forge <path>`):
@@ -232,10 +255,13 @@ forge benchmark repair --mode offline --format markdown          # simulated_moc
 forge benchmark repair --mode offline --docker --format markdown # real Docker (fails closed if Docker stopped)
 ```
 
-- **Test Status (Python 3.13.6 on Apple M1):** `2,182 passed, 8 skipped, 0 failed` offline (`2,190` collected); `3/3` `FORGE_DOCKER_TESTS=1` Docker isolation tests passing (`11.83s`); `3/3` `FORGE_LIVE_OLLAMA_TESTS=1` tests passing (`4.73s`).
-- **Repair Benchmark (`qwen2.5:3b` / `forge-runner:py311` on M1 8 GB):** Under `simulated_mock` verification (`MagicMockSandbox`), `11/11` (`100.0%`) in offline mode and `6/11` (`54.5%`) with live `qwen2.5:3b` synthesis (does **not** establish runtime repair correctness). Under `--docker` (`forge-runner:py311`), offline deterministic mode achieves **11/11 (`60.01s`)** real container verification; concurrent Docker + `qwen2.5:3b` on 8 GB RAM hits `docker info` timeouts (`sandbox_unavailable` fail-closed).
-- **Codebase Size Methodology:** `89,615` raw Python lines in `app/forge` (`find app/forge -name "*.py" -print0 | xargs -0 wc -l`).
-- **Language Support Depth:** Deep AST symbol indexing, call graphs, module dependency graphs, change-impact analysis, and AST semantic verification are supported for **Python 3.11–3.13**. Other languages receive file-type breakdown and text/diff inspection only.
+- **Test Status (Python 3.13.6 on Apple M1, 8 GB RAM):** `2,386 passed, 15 skipped, 0 failed` offline; `6/6` `FORGE_DOCKER_TESTS=1` Docker isolation & end-to-end acceptance tests passing (`forge-runner:py311`).
+- **Observed Validation Evidence (Distinguished by Scope):**
+  - *Synthetic & Historical Repair Benchmarks:* `11/11` (`60.01s`) offline deterministic Docker verification ([repair_docker_offline.json](docs/benchmarks/repair_docker_offline.json)) and `1/1` (`28.78s`) live `qwen2.5:3b` + Docker `REP02_incorrect_logic` verification.
+  - *Real-World Read-Only Inspection (`pytest`):* `274` Python files analyzed in `24.12s` (`0` accepted findings, `1` ungrounded claim rejected; no repair/publication triggered).
+  - *Owned Acceptance Repositories:* Calculator fixture `VERIFIED_FIXED` in 1 attempt (`1 failed -> 1 passed`, `BLOCKED_DUPLICATE` on repeat); `thisisanimesh01/forge-textops-acceptance#1` published via single-command `forge` and left unmerged. FORGE makes **no** claim of third-party PR acceptance or unrestricted autonomous repair.
+- **Known Limitations & Safeguards:** Deep AST/semantic checks target Python 3.11–3.13; `python:3.11-slim` lacks `pytest` (configure `FORGE_DOCKER_IMAGE=forge-runner:py311`); concurrent Docker + `qwen2.5:3b` on 8 GB M1 RAM requires bounded prompts/tokens; cloud providers require explicit `--cloud` authorization; all PRs require explicit digest-bound approval and are never auto-merged.
+- **Codebase Size Methodology:** `89,615+` raw Python lines in `app/forge`.
 
 ---
 

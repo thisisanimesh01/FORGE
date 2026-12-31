@@ -425,7 +425,7 @@ def check_llm_provider(
             pinned = validate_url_target(tags_url, allow_loopback=True, resolve_dns=True)
             is_mocked = getattr(urllib.request.urlopen, "__module__", "") != "urllib.request"
             req_url = tags_url if is_mocked else pinned.build_pinned_url()
-            req_headers = {"User-Agent": "FORGE-Doctor/0.1.0b1"}
+            req_headers = {"User-Agent": "FORGE-Doctor/0.2.0b1"}
             if not is_mocked:
                 req_headers["Host"] = pinned.host_header
 
