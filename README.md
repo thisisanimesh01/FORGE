@@ -103,7 +103,7 @@ flowchart TD
 
 The orchestration demo in `scripts/demo_e2e.py` uses simulated adapters to exercise the workflow state machine. The Docker acceptance suite and Docker fixture benchmark execute real container checks. The fixture score measures expected outcomes across the benchmark, including cases where a repair should be withheld.
 
-The supervised live acceptance run published an [unmerged textops PR in a public fixture repository](https://github.com/thisisanimesh01/forge-textops-acceptance/pull/1). The repository was subsequently archived. GitHub currently returns 404 for this historical link.
+[FORGE PR #74](https://github.com/thisisanimesh01/FORGE/pull/74) documents the live single-command acceptance run and its unmerged PR in a controlled textops fixture. The evidence covers supervised publication in that fixture.
 
 ## Security and limitations
 
