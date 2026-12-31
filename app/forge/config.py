@@ -2,8 +2,9 @@
 
 import os
 import re
+import sqlite3
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -33,12 +34,66 @@ def redact_secrets(text: str) -> str:
     return sanitized
 
 
+def get_forge_state_dir() -> Path:
+    """Return the CWD-independent FORGE state/configuration directory.
+
+    Honors ``FORGE_STATE_DIR`` or ``FORGE_HOME`` when set; otherwise defaults
+    to ``~/.forge``.
+    """
+    override = (os.environ.get("FORGE_STATE_DIR") or os.environ.get("FORGE_HOME") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (Path.home() / ".forge").resolve()
+
+
+def get_default_db_path() -> Path:
+    """Return the default CWD-independent SQLite database path."""
+    return get_forge_state_dir() / "forge.sqlite3"
+
+
+def resolve_env_files() -> Tuple[Path, ...]:
+    """Return ordered env files: user-level state dir ``.env``, then CWD ``.env``.
+
+    Explicit process environment variables always take precedence over env files.
+    """
+    explicit = (os.environ.get("FORGE_ENV_FILE") or "").strip()
+    if explicit:
+        return (Path(explicit).expanduser(),)
+    return (get_forge_state_dir() / ".env", Path(".env"))
+
+
+def migrate_legacy_database(source: Path, destination: Optional[Path] = None) -> Path:
+    """Safely copy a legacy SQLite database to the state directory without overwriting or deleting.
+
+    Uses SQLite's online backup API. Refuses if ``source`` does not exist or if
+    ``destination`` already exists. Never deletes or modifies ``source``.
+    """
+    src = Path(source).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Source database does not exist: {src}")
+    dst = (
+        Path(destination).expanduser().resolve()
+        if destination is not None
+        else get_default_db_path().resolve()
+    )
+    if src == dst:
+        raise ValueError(f"Source and destination database paths are identical: {dst}")
+    if dst.exists():
+        raise FileExistsError(
+            f"Destination database already exists and will not be overwritten: {dst}"
+        )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(src) as src_conn, sqlite3.connect(dst) as dst_conn:
+        src_conn.backup(dst_conn)
+    return dst
+
+
 class ForgeSettings(BaseSettings):
     """Central configuration for FORGE runtime."""
 
     model_config = SettingsConfigDict(
         env_prefix="FORGE_",
-        env_file=".env",
+        env_file=(".env",),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -47,7 +102,10 @@ class ForgeSettings(BaseSettings):
     log_level: str = Field(default="INFO", description="Logging verbosity")
 
     # Storage paths
-    db_path: Path = Field(default=Path("forge.sqlite3"), description="Path to SQLite run/event database")
+    db_path: Path = Field(
+        default_factory=get_default_db_path,
+        description="Path to SQLite run/event database (defaults to ~/.forge/forge.sqlite3)",
+    )
     workspace_dir: Path = Field(
         default=Path("/tmp/forge_workspaces"),
         description="Base temporary directory for acquired repositories",
@@ -154,4 +212,4 @@ class ForgeSettings(BaseSettings):
 
 def get_settings() -> ForgeSettings:
     """Factory to retrieve loaded settings instance."""
-    return ForgeSettings()
+    return ForgeSettings(_env_file=resolve_env_files())

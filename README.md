@@ -157,6 +157,14 @@ Available flags on `forge inspect-path <path>` (and `forge <path>`):
 - `--resume <run_id>`: resume a persisted selection handoff and workflow from the local store without re-running discovery.
 - `--json`: emit the analysis result as JSON without interactive prompts.
 
+### CWD-Independent Configuration & State Directory
+By default, FORGE stores its SQLite state database at `~/.forge/forge.sqlite3` and loads user-level configuration from `~/.forge/.env` (overrideable with `FORGE_STATE_DIR` / `FORGE_HOME`, `FORGE_ENV_FILE`, `FORGE_DB_PATH`, and project-local `.env` or explicit environment variables). This ensures consistent provider and database resolution across terminals regardless of the working directory.
+
+To safely copy an existing legacy `forge.sqlite3` into the state directory without overwriting or deleting the source database:
+```bash
+forge db migrate-state /path/to/legacy/forge.sqlite3
+```
+
 Behavior guarantees:
 - Model output must pass a typed contract and repository grounding; malformed, truncated, unsupported or fabricated findings are rejected.
 - Model-derived findings are reported as `suspected` pending deterministic evidence validation; only deterministic evidence may classify a finding as `confirmed`.
