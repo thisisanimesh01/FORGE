@@ -1535,15 +1535,24 @@ class P15RepairService:
         }:
             return "REJECTED", f"Regression test did not fail on defective baseline ({base_reg_chk.outcome.value})."
         rep_snippet = (rep_reg_chk.raw_output_snippet or "").lower()
+        rep_positive_tests = rep_reg_chk.tests_passed + rep_reg_chk.tests_xpassed
+        if "py_compile" in " ".join(rep_reg_chk.command):
+            return "REJECTED", "Regression verification requires executed tests, not py_compile alone."
         if (
             rep_reg_chk.outcome != CheckOutcome.PASSED
+            or rep_reg_chk.malformed_report
+            or rep_positive_tests <= 0
             or (rep_reg_chk.tests_passed == 0 and (rep_reg_chk.tests_skipped > 0 or "skipped" in rep_snippet))
         ):
             return "REJECTED", f"Candidate patch failed regression test on patched snapshot ({rep_reg_chk.outcome.value})."
         if checks:
             for chk, res in zip(checks, rep_results):
-                if chk.is_required and res.outcome != CheckOutcome.PASSED:
-                    return "REJECTED", f"Required verification check '{chk.check_id}' did not pass ({res.outcome.value})."
+                if chk.is_required:
+                    is_compile_check = "py_compile" in " ".join(chk.command)
+                    if res.outcome != CheckOutcome.PASSED or res.malformed_report:
+                        return "REJECTED", f"Required verification check '{chk.check_id}' did not pass ({res.outcome.value})."
+                    if not is_compile_check and (res.tests_passed + res.tests_xpassed) <= 0:
+                        return "REJECTED", f"Required verification check '{chk.check_id}' recorded zero executed passing tests."
         if reg_class == RegressionClassification.REGRESSION_DETECTED:
             return "REJECTED", "Candidate patch introduced a regression in existing tests."
         if reg_class in {RegressionClassification.INCONCLUSIVE, RegressionClassification.ENVIRONMENT_MISMATCH}:
