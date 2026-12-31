@@ -81,12 +81,13 @@ def create_console(
     target_stream = stream if stream is not None else sys.stdout
     no_color = force_plain or _is_no_color() or _is_dumb_term()
     width: Optional[int] = None
-    try:
-        cols = shutil.get_terminal_size(fallback=(80, 24)).columns
-        if cols > 0:
-            width = cols
-    except Exception:
-        width = 80
+    if not force_plain and getattr(target_stream, "isatty", lambda: False)():
+        try:
+            cols = shutil.get_terminal_size(fallback=(80, 24)).columns
+            if cols > 0:
+                width = cols
+        except Exception:
+            width = 80
     return Console(
         file=target_stream,
         no_color=no_color,
@@ -107,6 +108,19 @@ def _severity_style(severity: str) -> str:
         return "yellow"
     if sev == "low":
         return "cyan"
+    return "dim"
+
+
+def _evidence_style(evidence: str) -> str:
+    ev = evidence.lower()
+    if ev == "confirmed":
+        return "bold green"
+    if ev == "suspected":
+        return "yellow"
+    if ev == "blocked":
+        return "bold red"
+    if ev == "rejected":
+        return "dim red"
     return "dim"
 
 
@@ -211,7 +225,7 @@ class ForgeTerminalUI:
         if self.json_output or not entries:
             return
 
-        if not self.is_tty:
+        if not self.is_tty or self.is_narrow:
             self.console.print(f"Prioritized findings ({len(entries)}):")
             for idx, entry in enumerate(entries, start=1):
                 sev = sanitize_terminal_text(entry.get("severity") or "unknown", single_line=True)
@@ -220,24 +234,31 @@ class ForgeTerminalUI:
                 ev = sanitize_terminal_text(entry.get("evidence_classification") or "unknown", single_line=True)
                 loc = sanitize_terminal_text(entry.get("source_location") or "", single_line=True)
                 loc_part = f" ({loc})" if loc else ""
-                self.console.print(
-                    rich_escape(f"  {idx}. [{sev} | confidence: {conf}] {title}{loc_part} — {ev}")
-                )
+                if self.use_color:
+                    line = Text()
+                    line.append(f"  {idx}. [")
+                    line.append(sev, style=_severity_style(sev))
+                    line.append(f" | confidence: {conf}] {title}{loc_part} — ")
+                    line.append(ev, style=_evidence_style(ev))
+                    self.console.print(line)
+                else:
+                    self.console.print(
+                        rich_escape(f"  {idx}. [{sev} | confidence: {conf}] {title}{loc_part} — {ev}")
+                    )
             return
 
         table = Table(
             title=f"Prioritized findings ({len(entries)})",
             show_header=True,
             header_style="bold",
-            expand=not self.is_narrow,
-            box=None if self.is_narrow else None,
+            expand=True,
         )
-        table.add_column("#", style="bold cyan", width=3, justify="right")
-        table.add_column("Severity", width=9)
-        table.add_column("Conf.", width=10)
-        table.add_column("Evidence", width=10)
-        table.add_column("Location", style="dim", overflow="fold")
-        table.add_column("Title", overflow="fold")
+        table.add_column("#", style="bold cyan", width=3, justify="right", no_wrap=True)
+        table.add_column("Severity", min_width=8, no_wrap=True)
+        table.add_column("Conf.", min_width=8, no_wrap=True)
+        table.add_column("Evidence", min_width=9, no_wrap=True)
+        table.add_column("Location", style="dim", overflow="fold", ratio=2)
+        table.add_column("Title", overflow="fold", ratio=3)
 
         for idx, entry in enumerate(entries, start=1):
             sev = sanitize_terminal_text(entry.get("severity") or "unknown", single_line=True)
@@ -249,7 +270,7 @@ class ForgeTerminalUI:
                 str(idx),
                 Text(sev, style=_severity_style(sev)),
                 conf,
-                ev,
+                Text(ev, style=_evidence_style(ev)),
                 loc,
                 title,
             )
@@ -404,11 +425,11 @@ class ForgeTerminalUI:
                 for k, v in stage_durations.items()
             ]
             self.console.print(f"Stage durations: {rich_escape(', '.join(dur_parts))}")
-        clean_lines = [safe_rich_text(ln) for ln in summary_text.splitlines()]
+        clean_lines = [sanitize_terminal_text(ln) for ln in summary_text.splitlines()]
         if self.is_tty and not self.is_narrow:
             style = _status_style(overall_status)
-            body = "\n".join(clean_lines)
-            self.console.print(Panel(body, title="FORGE Summary", border_style=style, expand=False))
+            body = Text("\n".join(clean_lines), overflow="fold", no_wrap=False)
+            self.console.print(Panel(body, title="FORGE Summary", border_style=style, expand=True))
         else:
             for ln in clean_lines:
-                self.console.print(ln)
+                self.console.print(rich_escape(ln))

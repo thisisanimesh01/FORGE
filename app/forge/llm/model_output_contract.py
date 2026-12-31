@@ -6,6 +6,7 @@ findings are rejected.
 """
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -178,14 +179,28 @@ def _safe_repo_path(repo_root: Path, affected_file: str) -> Optional[Path]:
     return resolved
 
 
+_MISSING_FILE_CLAIM_RE = re.compile(
+    r"\b(?:missing|absent|does\s+not\s+exist|not\s+found|no\s+such\s+file|lacks)\b",
+    re.IGNORECASE,
+)
+_DOC_FILE_NAMES = {
+    "readme", "readme.md", "readme.rst", "readme.txt",
+    "contributing", "contributing.md", "contributing.rst",
+    "license", "license.md", "license.txt",
+    "changelog", "changelog.md", "changelog.rst",
+}
+
+
 def ground_model_findings(
     contract: ModelAnalysisOutputContract,
     repo_root: Path,
 ) -> Tuple[List[GroundedModelFinding], List[ModelFindingRejection]]:
     """Ground model findings against the actual repository.
 
-    A finding is accepted only if the claimed file exists and the cited
-    line range lies within the file. Everything else is rejected.
+    A finding is accepted only if the claimed file exists, the cited
+    line range lies within the file, and the claim does not contradict
+    observed repository facts. Model-proposed unverified findings never
+    retain 'confirmed' confidence.
     """
     grounded: List[GroundedModelFinding] = []
     rejected: List[ModelFindingRejection] = []
@@ -193,6 +208,27 @@ def ground_model_findings(
         path = _safe_repo_path(repo_root, finding.affected_file)
         if path is None or not path.is_file():
             rejected.append(ModelFindingRejection(index=idx, reason=f"affected file does not exist: {finding.affected_file}"))
+            continue
+        claim_text = f"{finding.title} {finding.description}"
+        if _MISSING_FILE_CLAIM_RE.search(claim_text) and (
+            path.name.lower() in _DOC_FILE_NAMES or "file" in claim_text.lower() or "readme" in claim_text.lower()
+        ):
+            rejected.append(
+                ModelFindingRejection(
+                    index=idx,
+                    reason=f"contradictory missing-file claim: {finding.affected_file} exists",
+                )
+            )
+            continue
+        if path.name.lower() in _DOC_FILE_NAMES and finding.defect_category in {
+            "syntax_error", "logic_error", "runtime_error", "type_error", "import_error",
+        }:
+            rejected.append(
+                ModelFindingRejection(
+                    index=idx,
+                    reason=f"non-code documentation file {finding.affected_file} cannot host {finding.defect_category}",
+                )
+            )
             continue
         try:
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -204,6 +240,8 @@ def ground_model_findings(
             continue
         excerpt_lines = lines[finding.start_line - 1 : finding.end_line]
         excerpt = "\n".join(excerpt_lines)
+        # Model-proposed findings are unverified ('suspected') and must not claim 'confirmed' confidence.
+        capped_confidence = "high" if finding.confidence == "confirmed" else finding.confidence
         grounded.append(
             GroundedModelFinding(
                 title=finding.title,
@@ -212,7 +250,7 @@ def ground_model_findings(
                 start_line=finding.start_line,
                 end_line=finding.end_line,
                 severity=finding.severity,
-                confidence=finding.confidence,
+                confidence=capped_confidence,
                 defect_category=finding.defect_category,
                 limitations=finding.limitations,
                 source_excerpt=excerpt,

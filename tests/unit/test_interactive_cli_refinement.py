@@ -117,8 +117,8 @@ def test_prioritized_findings_display_severity_and_confidence(tmp_path, monkeypa
     res = runner.invoke(app, ["inspect-path", str(repo)], input="q\n")
     assert res.exit_code == 0, res.output
     assert "Prioritized findings (2):" in res.output
-    assert "1. [critical | confidence: high] Critical command risk (app.py:1-2)" in res.output
-    assert "2. [medium | confidence: medium] SyntaxError in broken.py (broken.py:1-1)" in res.output
+    assert "1. [medium | confidence: medium] SyntaxError in broken.py (broken.py:1-1)" in res.output
+    assert "2. [critical | confidence: high] Critical command risk (app.py:1-2)" in res.output
     assert "Selection cancelled." in res.output
     assert "Selection: cancelled (no finding persisted)" in res.output
 

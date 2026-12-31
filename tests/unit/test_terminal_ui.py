@@ -81,10 +81,13 @@ def test_no_color_and_dumb_term_emit_no_ansi(monkeypatch):
 
 def test_narrow_terminal_renders_cleanly(monkeypatch):
     import os
+    from rich.console import Console
 
     monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((48, 24)))
     buf = io.StringIO()
     ui = ForgeTerminalUI(stream=buf, force_plain=True)
+    ui.console = Console(file=buf, width=48, no_color=True, soft_wrap=True)
+    ui.is_narrow = (ui.console.width or 80) < 80
     assert ui.is_narrow is True
     ui.render_header(
         version="0.1.0b1",
@@ -161,3 +164,147 @@ def test_malformed_model_output_rejected_without_fabricating_findings(tmp_path, 
 
 def test_strip_terminal_controls_removes_c1_and_esc():
     assert strip_terminal_controls("hello\x9b31mworld\x1b[0m!") == "hello31mworld!"
+
+
+def test_contradictory_missing_file_claim_and_doc_syntax_rejected(tmp_path):
+    from forge.llm.model_output_contract import ground_model_findings, parse_model_analysis_output
+
+    _write(tmp_path / "README.rst", "pytest\n======\n:target: https://example.com\n")
+    _write(tmp_path / "app.py", "def ok():\n    return 1\n")
+    payload = {
+        "execution": "genuine",
+        "findings": [
+            {
+                "title": "Missing README file",
+                "description": "The repository does not contain a README file.",
+                "affected_file": "README.rst",
+                "start_line": 1,
+                "end_line": 1,
+                "severity": "critical",
+                "confidence": "confirmed",
+                "defect_category": "documentation",
+            },
+            {
+                "title": "Syntax error in README",
+                "description": "Bad syntax",
+                "affected_file": "README.rst",
+                "start_line": 1,
+                "end_line": 1,
+                "severity": "high",
+                "confidence": "confirmed",
+                "defect_category": "syntax_error",
+            },
+            {
+                "title": "Possible logic issue",
+                "description": "Check return value",
+                "affected_file": "app.py",
+                "start_line": 1,
+                "end_line": 2,
+                "severity": "medium",
+                "confidence": "confirmed",
+                "defect_category": "logic_error",
+            },
+        ],
+    }
+    contract, err = parse_model_analysis_output(json.dumps(payload))
+    assert contract is not None and err is None
+    grounded, rejected = ground_model_findings(contract, tmp_path)
+    assert len(rejected) == 2
+    assert len(grounded) == 1
+    assert grounded[0].affected_file == "app.py"
+    assert grounded[0].confidence == "high"  # capped from unsupported 'confirmed'
+
+
+def test_confirmed_defect_ranks_ahead_of_speculative_critical_finding():
+    from forge.schemas import FindingConfidence, FindingSeverity
+    from forge.workflow.p14_selection import CandidateFinding, prioritize_findings
+
+    speculative = CandidateFinding(
+        finding_id="find_model_app.py:1",
+        title="Speculative critical",
+        description="Maybe bad",
+        severity=FindingSeverity.CRITICAL,
+        confidence=FindingConfidence.HIGH,
+        affected_file="app.py",
+        start_line=1,
+        end_line=2,
+        defect_category="logic_error",
+        classification="suspected",
+        source="model",
+    )
+    confirmed = CandidateFinding(
+        finding_id="find_syntax_broken.py:1",
+        title="SyntaxError in broken.py",
+        description="Confirmed syntax error",
+        severity=FindingSeverity.MEDIUM,
+        confidence=FindingConfidence.MEDIUM,
+        affected_file="broken.py",
+        start_line=1,
+        end_line=1,
+        defect_category="syntax_error",
+        classification="confirmed",
+        source="static",
+    )
+    ordered = prioritize_findings([speculative, confirmed])
+    assert [c.finding_id for c in ordered] == ["find_syntax_broken.py:1", "find_model_app.py:1"]
+
+
+def test_non_python_file_never_runs_py_compile_reproduction(tmp_path):
+    from datetime import datetime, timezone
+    from forge.workflow.p14_selection import (
+        RepositoryIdentity,
+        SelectionHandoff,
+        SelectionSourceLocation,
+    )
+    from forge.workflow.p15_reproduction import P15PlanBuilder
+
+    _write(tmp_path / "README.rst", "Header\n:target: https://example.com\n")
+    handoff = SelectionHandoff(
+        repository_identity=RepositoryIdentity(target_path=str(tmp_path)),
+        original_repository_path=str(tmp_path),
+        repository_revision="deadbeef",
+        finding_id="find_readme",
+        finding_title="Missing README file",
+        finding_classification="suspected",
+        affected_files=["README.rst"],
+        source_locations=[SelectionSourceLocation(file_path="README.rst", start_line=1, end_line=1)],
+        evidence_ids=["evi_1"],
+        provider_provenance="forge:system",
+        selection_timestamp=datetime.now(timezone.utc),
+        run_id="run_test_nonpy",
+    )
+    plans = P15PlanBuilder(workspace_root=tmp_path).build(handoff)
+    assert plans == []
+
+
+def test_summary_panel_and_findings_table_wrap_without_clipping(monkeypatch):
+    import os
+    from rich.console import Console
+
+    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(80, 24): os.terminal_size((100, 24)))
+    buf = io.StringIO()
+    ui = ForgeTerminalUI(stream=buf, force_plain=False)
+    ui.console = Console(file=buf, force_terminal=True, width=100, no_color=True, soft_wrap=True)
+    ui.is_tty = True
+    ui.is_narrow = False
+
+    long_path = "src/very/long/nested/package/module_name_that_should_wrap_cleanly.py:120-145"
+    ui.render_findings_list(
+        [
+            {
+                "number": 1,
+                "severity": "medium",
+                "confidence": "medium",
+                "evidence_classification": "confirmed",
+                "source_location": long_path,
+                "title": "SyntaxError in deeply nested module with a long descriptive title",
+            }
+        ]
+    )
+    long_cmd = "Resume command: forge p15-resume run_1234567890ab --workspace /Users/example/very/long/repository/path"
+    ui.render_summary(long_cmd, overall_status="INCOMPLETE")
+    out = buf.getvalue()
+    assert "..." not in out
+    assert "_wrap_cleanly" in out
+    assert "run_1234567890ab" in out
+    assert "/Users/example/very/long/repository/path" in out

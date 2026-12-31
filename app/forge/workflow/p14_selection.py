@@ -127,9 +127,9 @@ def candidate_sort_key(candidate: CandidateFinding) -> tuple:
     repair_eligible = 1 if candidate.classification == "confirmed" else 0
     duplicate = 0 if candidate.classification != "rejected" else 1
     return (
-        severity_rank,
         class_rank,
         -evidence_rank,
+        severity_rank,
         confidence_rank,
         scope,
         -security,
